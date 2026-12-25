@@ -13,15 +13,24 @@ import { filterWorkflowForUser } from '../core/utils/rbacScope.js';
 import { globalSearchController } from '../modules/search/search.controller.js';
 import { checkAndSendPlacementAlerts } from '../modules/email/email.service.js';
 
-// Run only against an explicitly named, isolated localhost replica set.
+// By default require the isolated placementTest replica set. For --standalone
+// verify a separate, disposable local process with a dedicated data directory.
+const standalone = process.argv.includes('--standalone');
+const host = standalone ? '127.0.0.1:37952' : '127.0.0.1:37951';
 // Each run uses a fresh unique database. Never load .env or run application startup.
 const db = 'placement_test_' + new mongoose.Types.ObjectId();
-await mongoose.connect('mongodb://127.0.0.1:37951/' + db + '?directConnection=true', {
+await mongoose.connect('mongodb://' + host + '/' + db + '?directConnection=true', {
   serverSelectionTimeoutMS: 4000, autoCreate: false, autoIndex: false,
 });
 try {
   const hello = await mongoose.connection.db.admin().command({ hello: 1 });
-  assert.equal(hello.setName, 'placementTest');
+  if (standalone) {
+    assert.equal(hello.setName, undefined);
+    const options = await mongoose.connection.db.admin().command({ getCmdLineOpts: 1 });
+    assert.match(options.parsed.storage.dbPath, /[\\/]placement-standalone-test$/);
+  } else {
+    assert.equal(hello.setName, 'placementTest');
+  }
   const oid = () => new mongoose.Types.ObjectId();
   const rto = { _id: oid(), name: 'Test A+' };
   const other = { _id: oid(), name: 'Test A+ West' };
@@ -73,7 +82,20 @@ try {
   await updateAppointment(wid, String(appt._id), { commencementDate: '2021-01-01' });
   assert.equal((await detail()).completionDate, '2099-01-05');
   await assert.rejects(updateInternship(wid, String(int._id), { end: '2019-01-01' }), /before commencement/);
-  await StudentService.updateStudent('STU1', { completionDate: '2099-02-05', suburb: 'Mixed' }, admin);
+  if (standalone) {
+    const before = await Workflow.collection.findOne({ _id: wf._id });
+    const original = await Student.collection.findOne({ _id: own._id });
+    await assert.rejects(StudentService.updateStudent('STU1', {
+      completionDate: '2099-02-05', suburb: 'Mixed', assignedRto: 'Should not exist',
+    }, admin), err => err.statusCode === 409 && err.details.code === 'SEPARATE_PLACEMENT_DATES');
+    assert.equal(await Rto.countDocuments({ name: 'Should not exist' }), 0);
+    assert.deepEqual(await Workflow.collection.findOne({ _id: wf._id }), before);
+    assert.deepEqual(await Student.collection.findOne({ _id: own._id }), original);
+    await StudentService.updateStudent('STU1', { completionDate: '2099-02-05' }, admin);
+    await StudentService.updateStudent('STU1', { suburb: 'Mixed' }, actor);
+  } else {
+    await StudentService.updateStudent('STU1', { completionDate: '2099-02-05', suburb: 'Mixed' }, admin);
+  }
   assert.equal((await detail()).suburb, 'Mixed');
   const saved = await Workflow.collection.findOne({ _id: wf._id });
   assert.equal(saved.appointments[1].expectedCompletionDate, '2099-02-05');
@@ -109,7 +131,7 @@ try {
   // Confirm that a failed mixed edit rolls back the date change too.
   await assert.rejects(StudentService.updateStudent('STU1', { completionDate: '2099-03-01', status: 'invalid' }, admin));
   assert.equal((await detail()).completionDate, '2099-02-05');
-  process.env.PLACEMENT_AUDIT_URI = 'mongodb://127.0.0.1:37951/' + db + '?directConnection=true';
+  process.env.PLACEMENT_AUDIT_URI = 'mongodb://' + host + '/' + db + '?directConnection=true';
   process.argv[2] = 'STU1';
   await import('./placementHistoryDryRun.js');
   assert.deepEqual(await Student.collection.find().toArray(), snapshots);

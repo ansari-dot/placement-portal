@@ -95,12 +95,15 @@ export function updatePlacementDates(workflow, { appt, internship }, patch) {
     for (const field of [startField, endField]) {
       guard[path + field] = item[field] || { $in: ['', null] };
     }
+    if ((start === undefined || start === (item[startField] || '')) &&
+        (end === undefined || end === (item[endField] || ''))) return;
     if (start !== undefined) changes[path + startField] = start;
     if (end !== undefined) changes[path + endField] = end;
     changes[path + 'updatedAt'] = new Date();
   }
   target('appointments', appt, 'commencementDate', 'expectedCompletionDate');
   target('internships', internship, 'start', 'end');
+  if (!Object.keys(changes).length) return;
   if (appt) {
     if (start !== undefined) appt.commencementDate = start;
     if (end !== undefined) appt.expectedCompletionDate = end;

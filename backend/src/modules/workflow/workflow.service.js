@@ -791,8 +791,8 @@ export const updateAppointment = async (workflowId, appointmentId, appointmentDa
     const actualDbId = appt._id;
 
     const saveDates = updatePlacementDates(workflow, { appt }, appointmentData);
-    if (saveDates && Object.keys(appointmentData).every(k => ['commencementDate', 'expectedCompletionDate'].includes(k))) {
-        await saveDates();
+    if (Object.keys(appointmentData).every(k => ['commencementDate', 'expectedCompletionDate'].includes(k))) {
+        if (saveDates) await saveDates();
         return appt;
     }
     Object.assign(workflow.appointments[appointmentIndex], appointmentData);

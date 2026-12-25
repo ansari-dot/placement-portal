@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { X, Building2, Calendar, MapPin, User, Mail, Phone, Loader2, CheckCircle2 } from 'lucide-react';
 import { toast } from 'react-toastify';
-import { updateStudent } from '../../api/studentsApi';
+import { savePlacementForm } from '../../api/studentsApi';
 import { fetchWorkflows, updateInternshipRequest } from '../../api/workflowApi';
 import {
   PLACEMENT_SITES,
@@ -118,6 +118,7 @@ export default function EditAssignedIndustryModal({
       state: ind.state || student?.state || 'VIC',
       postCode: ind.postCode || student?.postCode || '',
       commencementDate: student?.commencementDate || student?.placementStart || '',
+      originalStart: student?.commencementDate || student?.placementStart || '',
       notes: ind.notes || student?.placementNotes || '',
     });
   };
@@ -148,6 +149,7 @@ export default function EditAssignedIndustryModal({
           state: student.state || 'VIC',
           postCode: student.postCode || '',
           commencementDate: student.commencementDate || student.placementStart || '',
+          originalStart: student.commencementDate || student.placementStart || '',
           notes: student.placementNotes || '',
         });
       }
@@ -242,13 +244,21 @@ export default function EditAssignedIndustryModal({
         industrySuburb: formData.suburb.trim(),
         industryState: formData.state,
         industryPostCode: formData.postCode.trim(),
-        commencementDate: formData.commencementDate,
+        ...(formData.commencementDate !== formData.originalStart
+          ? { commencementDate: formData.commencementDate } : {}),
         placementNotes: formData.notes.trim(),
         contactedIndustries: updatedContacts,
       };
 
       if (studentDbId) {
-        await updateStudent(studentDbId, updatedPayload);
+        const { complete, savedDates } = await savePlacementForm(studentDbId, updatedPayload);
+        if (!complete) {
+          if (savedDates) {
+            setFormData(prev => ({ ...prev, originalStart: savedDates.commencementDate || '' }));
+            toast.info('Date saved. Review and save the remaining industry changes.');
+          }
+          return;
+        }
       }
 
       // Propagate changes to matching workflow request
