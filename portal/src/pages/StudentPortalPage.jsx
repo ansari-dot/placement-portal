@@ -1,3 +1,4 @@
+import { PLACEMENT_DATA_CHANGED } from '../api/placementEvents';
 import React, { useState, useEffect } from 'react';
 import { useSelector } from 'react-redux';
 import { useSearchParams } from 'react-router-dom';
@@ -303,12 +304,12 @@ export default function StudentPortalPage() {
     };
 
     window.addEventListener('focus', handleFocus);
-    window.addEventListener('PLACEMENT_DATA_CHANGED', handleDataChanged);
+    window.addEventListener(PLACEMENT_DATA_CHANGED, handleDataChanged);
 
     return () => {
       clearInterval(pollInterval);
       window.removeEventListener('focus', handleFocus);
-      window.removeEventListener('PLACEMENT_DATA_CHANGED', handleDataChanged);
+      window.removeEventListener(PLACEMENT_DATA_CHANGED, handleDataChanged);
     };
   }, []);
 
@@ -463,12 +464,6 @@ export default function StudentPortalPage() {
         });
       });
 
-      if (
-        matchedInternships.some(i => ['Completed', 'Placement Completed'].includes(i.status)) ||
-        matchedAppointments.some(a => ['Completed', 'Placement Completed'].includes(a.status))
-      ) {
-        setStudentProfile(prev => prev ? ({ ...prev, placementStatus: 'Placement Completed' }) : prev);
-      }
 
       // Sort so confirmed/active or newest scheduled appointment appears first
       matchedAppointments.sort((a, b) => {
@@ -705,82 +700,8 @@ export default function StudentPortalPage() {
     return 1;
   };
 
-  // Derive dynamic real-time status: synchronizes database record, active workflows, appointments, and internships
-  const effectiveStatus = (() => {
-    const isSnoozedOrInactive =
-      studentProfile?.snoozed === true ||
-      studentProfile?.internshipPriority === 'Snooze' ||
-      studentProfile?.internshipPriority === 'Inactive' ||
-      studentProfile?.status === 'Inactive' ||
-      studentRequests.some(r => r.priority === 'Snooze' || r.priority === 'Inactive');
-
-    if (isSnoozedOrInactive) return 'Snoozed';
-
-    // Canonical status from backend is the single source of truth when available
-    const canonical = studentProfile?.canonicalPlacementStatus || studentProfile?.placementStatus || studentProfile?.canonicalStatus;
-
-    // Filter active internships (Stage 4 / 5)
-    const activeInts = studentInternships.filter(i =>
-      !['Withdrawn', 'Student Withdraw', 'Student Withdrawn', 'Cancelled', 'Declined', 'Industry Rejected', 'Not Suitable Site', 'Student Missed Appointment', 'No Show'].includes(i.status)
-    );
-
-    // Filter active appointments (Stage 3)
-    const activeAppts = studentAppointments.filter(a =>
-      !['Withdrawn', 'Student Withdraw', 'Student Withdrawn', 'Cancelled', 'Declined', 'Industry Rejected', 'No Show', 'Not Suitable Site', 'Student Missed Appointment'].includes(a.status) &&
-      a.appointmentOutcome !== 'student_withdrawal' &&
-      a.appointmentOutcome !== 'industry_rejected' &&
-      a.appointmentOutcome !== 'student_missed' &&
-      a.appointmentOutcome !== 'not_suitable_site'
-    );
-
-    // If canonical or any internship / appointment indicates completion -> Placement Completed (Stage 5)
-    if (
-      canonical === 'Placement Completed' ||
-      activeInts.some(i => ['Completed', 'Placement Completed'].includes(i.status)) ||
-      studentAppointments.some(a => ['Completed', 'Placement Completed'].includes(a.status))
-    ) {
-      return 'Placement Completed';
-    }
-
-    // If canonical status is an exceptional status, preserve it accurately
-    if (['Student Withdraw', 'Industry Rejected', 'Student Missed Appointment', 'Not Suitable Site', 'Inactive', 'Snoozed'].includes(canonical)) {
-      return canonical;
-    }
-
-    // If student has an active internship, they are in Stage 4: Placement Started (NEVER fall back to Stage 2 'In Progress')
-    if (activeInts.length > 0) {
-      return 'Placement Started';
-    }
-
-    // If canonical status is Placement Started
-    if (canonical === 'Placement Started') {
-      return 'Placement Started';
-    }
-
-    // If student has an active appointment (Stage 3)
-    if (activeAppts.length > 0) {
-      const anySuccess = activeAppts.some(a => a.appointmentOutcome === 'successful');
-      return anySuccess ? 'Appointment Successful' : 'Appointment Scheduled';
-    }
-
-    // If canonical status is Appointment Successful or Scheduled
-    if (canonical === 'Appointment Successful' || canonical === 'Appointment Scheduled') {
-      return canonical;
-    }
-
-    // If student has requests in workflow (Stage 2)
-    if (studentRequests.length > 0) {
-      const reqStatus = studentRequests[0].status;
-      if (reqStatus === 'Industry Contacted') return 'Industry Contacted';
-      return 'In Progress';
-    }
-
-    if (canonical && canonical !== 'Awaiting') {
-      return canonical;
-    }
-
-    return 'Awaiting';
-  })();
+  const effectiveStatus = studentProfile?.canonicalStatus || studentProfile?.canonicalPlacementStatus ||
+    studentProfile?.placementStatus || 'Awaiting';
 
   const currentWorkflowStep = calculateWorkflowProgress(effectiveStatus);
 

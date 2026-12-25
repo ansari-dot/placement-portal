@@ -17,12 +17,6 @@ import AssignCoordinatorModal from './AssignCoordinatorModal';
 const FALLBACK_AVATAR = 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&h=100&fit=crop&crop=faces';
 
 const mapBackendStudent = (s) => {
-  const isSnoozedOrInactive =
-    s.snoozed === true ||
-    s.internshipPriority === 'Snooze' ||
-    s.internshipPriority === 'Inactive' ||
-    s.status === 'Inactive';
-
   return {
     dbId: s.id || s._id,
     id: s.studentId || s.id || '',
@@ -38,8 +32,8 @@ const mapBackendStudent = (s) => {
     location: s.location || s.suburb || '',
     state: s.state || '',
     status: s.status || 'Active',
-    placementStatus: isSnoozedOrInactive ? 'N/A' : (s.canonicalStatus || s.canonicalPlacementStatus || s.placementStatus || 'Awaiting'),
-    canonicalStatus: isSnoozedOrInactive ? 'N/A' : (s.canonicalStatus || s.canonicalPlacementStatus || s.placementStatus || 'Awaiting'),
+    placementStatus: s.canonicalStatus || s.canonicalPlacementStatus || s.placementStatus || 'Awaiting',
+    canonicalStatus: s.canonicalStatus || s.canonicalPlacementStatus || s.placementStatus || 'Awaiting',
     placementHours: s.placementHours ?? null,
     source: s.source || s.studentSource || '',
     created: s.created || (s.createdAt ? new Date(s.createdAt).toLocaleDateString('en-AU', { day: '2-digit', month: 'short', year: 'numeric' }) : ''),

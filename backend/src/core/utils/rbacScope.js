@@ -10,6 +10,20 @@ import {
   sanitizeStudentDataForRole,
 } from './rbacSanitizer.js';
 
+export const isRtoUser = user => ['RTO', 'RTO Manager'].includes(user?.role);
+export const exactName = name => new RegExp('^\\s*' + name.trim().replace(/[.*+?^$()|[\]\\]/g, '\\$&') + '\\s*$', 'i');
+
+export async function resolveRto(user) {
+  if (!isRtoUser(user)) return null;
+  if (user.rtoId) {
+    return mongoose.isObjectIdOrHexString(user.rtoId) ? RtoModel.findById(user.rtoId).lean() : null;
+  }
+  // Only an approved organisation binding or unique registered contact is trusted.
+  if (!user.email?.trim()) return null;
+  const matches = await RtoModel.find({ contactEmail: user.email.trim().toLowerCase() }).limit(2).lean();
+  return matches.length === 1 ? matches[0] : null;
+}
+
 /**
  * Builds a database query filter for the Student collection based on the acting user's role.
  */
@@ -44,80 +58,18 @@ export const getStudentQueryScope = async (user) => {
 
   // RTO Managers only see students registered under their own RTO
   if (role === 'RTO Manager' || role === 'RTO') {
-    let rtoName = user.rtoName;
-    let rtoId = user.rtoId;
-
-    if (!rtoName && userEmail) {
-      const matchedRto = await RtoModel.findOne({ contactEmail: userEmail });
-      if (matchedRto) {
-        rtoName = matchedRto.name;
-        rtoId = matchedRto._id;
-      }
-    }
-    if (!rtoName && user.requestedOrgName) {
-      const matchedRto = await RtoModel.findOne({
-        name: { $regex: user.requestedOrgName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' },
-      });
-      if (matchedRto) {
-        rtoName = matchedRto.name;
-        rtoId = matchedRto._id;
-      } else {
-        rtoName = user.requestedOrgName;
-      }
-    }
-
-    // If we have rtoId but not rtoName, or vice-versa, resolve from RtoModel
-    let rtoDoc = null;
-    if (rtoId && mongoose.Types.ObjectId.isValid(rtoId)) {
-      rtoDoc = await RtoModel.findById(rtoId).lean();
-      if (rtoDoc && !rtoName) rtoName = rtoDoc.name;
-    } else if (rtoName) {
-      rtoDoc = await RtoModel.findOne({
-        name: { $regex: rtoName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' },
-      }).lean();
-      if (rtoDoc && !rtoId) rtoId = rtoDoc._id;
-    }
-
-    const rtoConditions = [];
-    if (rtoId) {
-      rtoConditions.push({ rtoId });
-      if (mongoose.Types.ObjectId.isValid(rtoId)) {
-        rtoConditions.push({ rtoId: new mongoose.Types.ObjectId(rtoId) });
-        rtoConditions.push({ rtoId: String(rtoId) });
-      }
-    }
-    if (rtoName) {
-      const cleanName = rtoName.trim();
-      const escaped = cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      rtoConditions.push({ assignedRto: { $regex: `^${escaped}$`, $options: 'i' } });
-      rtoConditions.push({ institute: { $regex: `^${escaped}$`, $options: 'i' } });
-      rtoConditions.push({ assignedRto: { $regex: escaped, $options: 'i' } });
-      rtoConditions.push({ institute: { $regex: escaped, $options: 'i' } });
-    }
-    if (rtoDoc?.name && rtoDoc.name !== rtoName) {
-      const altEscaped = rtoDoc.name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      rtoConditions.push({ assignedRto: { $regex: altEscaped, $options: 'i' } });
-      rtoConditions.push({ institute: { $regex: altEscaped, $options: 'i' } });
-    }
-    if (rtoDoc?.code) {
-      rtoConditions.push({ rtoCode: rtoDoc.code });
-    }
-
-    // Auto-link any matching students in database that have null rtoId
-    if (rtoId && rtoName) {
-      try {
-        const linkFilter = {
-          $or: [
-            { assignedRto: { $regex: rtoName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
-            { institute: { $regex: rtoName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
-          ],
-          $or: [{ rtoId: null }, { rtoId: { $exists: false } }],
-        };
-        await StudentModel.updateMany(linkFilter, { $set: { rtoId, assignedRto: rtoName } });
-      } catch (_) {}
-    }
-
-    return rtoConditions.length > 0 ? { $or: rtoConditions } : { _id: null };
+    const rto = await resolveRto(user);
+    if (!rto) return { _id: null };
+    const direct = { rtoId: rto._id };
+    if (!rto.name?.trim()) return direct;
+    const name = exactName(rto.name);
+    if (await RtoModel.exists({ _id: { $ne: rto._id }, name })) return direct;
+    // Legacy names may fill an absent reference, never contradict an ID or another name.
+    const compatible = { $in: [null, '', name] };
+    return { $or: [direct, {
+      rtoId: null, assignedRto: compatible, institute: compatible,
+      $or: [{ assignedRto: name }, { institute: name }],
+    }] };
   }
 
   // Students only see their own record
@@ -247,7 +199,8 @@ export const filterWorkflowForUser = async (workflow, user) => {
   const isStudentAllowed = (stuId, stuName) => {
     const sId = String(stuId || '').toLowerCase().trim();
     const sName = String(stuName || '').toLowerCase().trim();
-    return allowedStudentIdSet.has(sId) || allowedStudentNameSet.has(sName);
+    if (isRtoUser(user) || sId) return allowedStudentIdSet.has(sId);
+    return  allowedStudentNameSet.has(sName);
   };
 
   // Filter students list in workflow

@@ -82,15 +82,20 @@ export default function IndustryPortalPage() {
     try {
       setSubmitting(true);
       const sId = editingStudent._id || editingStudent.id;
-      const payload = {
-        placementStatus: modalStatus,
-        appointmentDate: modalAppointmentDate || undefined,
-        appointmentTime: modalAppointmentTime || undefined,
-        commencementDate: modalCommencementDate || undefined,
-        completionDate: modalCompletionDate || undefined,
-      };
-
-      await updateStudent(sId, payload);
+      const payload = {};
+      // Do not send a displayed automatic completion as a manual confirmation.
+      if (modalStatus !== editingStudent.placementStatus) payload.placementStatus = modalStatus;
+      if (modalCommencementDate !== (editingStudent.commencementDate || '').slice(0, 10)) {
+        payload.commencementDate = modalCommencementDate;
+      }
+      if (modalCompletionDate !== (editingStudent.completionDate || '').slice(0, 10)) {
+        payload.completionDate = modalCompletionDate;
+      }
+      if (modalAppointmentDate !== (editingStudent.appointmentDate || '').slice(0, 10)) {
+        payload.appointmentDate = modalAppointmentDate;
+      }
+      if (modalAppointmentTime !== (editingStudent.appointmentTime || '')) payload.appointmentTime = modalAppointmentTime;
+      if (Object.keys(payload).length) await updateStudent(sId, payload);
       toast.success(`Placement info for ${editingStudent.name || 'Student'} updated successfully!`);
       await loadAssignedStudents();
       handleCloseModal();

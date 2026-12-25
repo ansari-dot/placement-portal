@@ -1,3 +1,4 @@
+import { projectWorkflowItem } from '../student/currentPlacement.service.js';
 import mongoose from 'mongoose';
 import StudentModel from '../student/student.model.js';
 import WorkflowModel from './workflow.model.js';
@@ -461,7 +462,7 @@ export const updateAppointmentController = async (req, res, next) => {
     res.status(200).json({
       message: 'Appointment updated successfully',
       success: true,
-      data: appointment,
+      data: await projectWorkflowItem(appointment),
     });
   } catch (error) {
     next(error);
@@ -574,7 +575,7 @@ export const updateInternshipController = async (req, res, next) => {
     res.status(200).json({
       message: 'Internship updated successfully',
       success: true,
-      data: internship,
+      data: await projectWorkflowItem(internship),
     });
   } catch (error) {
     next(error);

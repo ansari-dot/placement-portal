@@ -158,58 +158,13 @@ export default function WorkflowStep4Internships({
     const result = [];
     const seenIds = new Set();
 
-    // Helper: parse "YYYY-MM-DD" as local noon to avoid UTC timezone offset issues
-    const parseLocalDate = (str) => {
-      if (!str) return null;
-      const parts = String(str).split('T')[0].split('-').map(Number);
-      if (parts.length !== 3) return new Date(str);
-      const [y, m, d] = parts;
-      return new Date(y, m - 1, d, 12, 0, 0);
-    };
-
-    // Helper: recompute the display status based on dates — never trust stored 'Completed'
-    // if the end date hasn't arrived yet
-    const recomputeStatus = (storedStatus, startStr, endStr) => {
-      const now = new Date();
-      const endDate = parseLocalDate(endStr);
-      const startDate = parseLocalDate(startStr);
-      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-
-      // Terminal statuses that are always honoured regardless of dates
-      if (['Declined', 'Industry Rejected', 'Student Missed Appointment', 'Student Withdraw', 'Student Withdrawn', 'Not Suitable Site', 'Withdrawn', 'Cancelled'].includes(storedStatus)) return storedStatus;
-
-      if (endDate && !isNaN(endDate.getTime()) && endDate < todayStart) return 'Completed';
-
-      // "Completed" or "Placement Completed" is always honoured
-      if (storedStatus === 'Completed' || storedStatus === 'Placement Completed') {
-        return 'Completed';
-      }
-
-      // 'Confirmed' = appointment confirmed, placement underway — show based on dates
-      if (storedStatus === 'Confirmed') {
-        if (endDate && !isNaN(endDate.getTime()) && endDate <= now) {
-          return 'Completed'; // end date passed → now truly completed
-        }
-        if (startDate && !isNaN(startDate.getTime())) {
-          return 'Placement Started';
-        }
-        return 'Waiting to Join';
-      }
-
-      return storedStatus || 'Waiting to Join';
-    };
-
     // 1️⃣ First: add all items from the internships prop (directly from backend workflow.internships)
     if (internships && internships.length > 0) {
       internships.forEach((item, index) => {
         const id = item.id || item._id || `int-prop-${index}`;
         if (!seenIds.has(id)) {
           seenIds.add(id);
-          const computedStatus = recomputeStatus(
-            item.status,
-            item.start,
-            item.end
-          );
+          const computedStatus = item.status || 'Waiting to Join';
           const rawId = item.intId || item.apptId || '';
           const cleanedId = rawId ? `PL-${rawId.replace(/^(APPT|INT|PL)[-_]*/i, '')}` : `PL-${String(index + 1).padStart(3, '0')}`;
           // Look up canonical status from students prop (passed in from WorkflowPage)
@@ -217,15 +172,7 @@ export default function WorkflowStep4Internships({
             (item.studentId && (s.studentId === item.studentId || s.id === item.studentId || s._id === item.studentId)) ||
             (item.student && s.name && s.name.trim().toLowerCase() === item.student.trim().toLowerCase())
           );
-          // Row computed status takes priority: if the placement row is Completed (end date elapsed),
-          // the badge MUST show Placement Completed — never trust a stale backend canonical value.
-          const isRowCompleted = computedStatus === 'Completed' || computedStatus === 'Placement Completed';
-          const isRowStarted = !isRowCompleted && (computedStatus === 'Placement Started');
-          const canonForInt = isRowCompleted
-            ? 'Placement Completed'
-            : isRowStarted
-              ? (stuForInt?.canonicalStatus === 'Placement Completed' ? 'Placement Completed' : 'Placement Started')
-              : (stuForInt?.canonicalStatus || stuForInt?.canonicalPlacementStatus || item.studentCanonicalStatus || stuForInt?.placementStatus || 'Awaiting');
+          const canonForInt = item.studentCanonicalStatus || stuForInt?.canonicalStatus || stuForInt?.placementStatus || 'Awaiting';
           result.push({
             id,
             intId: cleanedId,
@@ -299,8 +246,8 @@ export default function WorkflowStep4Internships({
         let cancellationType = '';
 
         if (appt.status === 'Completed' || appt.status === 'Confirmed') {
-          // Use recomputeStatus to derive display status based on actual dates
-          status = recomputeStatus(appt.status, startDate, appt.expectedCompletionDate || endDateCalc);
+          const current = appt.studentCanonicalStatus || stuRecord?.canonicalStatus;
+          status = current === 'Placement Completed' ? 'Completed' : current || appt.status;
         } else if (appt.status === 'Declined') {
           // Distinguish not_suitable_site from industry rejection
           if (appt.appointmentOutcome === 'not_suitable_site') {
@@ -338,16 +285,7 @@ export default function WorkflowStep4Internships({
           seenIds.add(uniqueId);
           const rawApptId = appt.apptId || '';
           const cleanedApptId = rawApptId ? `PL-${rawApptId.replace(/^(APPT|INT|PL)[-_]*/i, '')}` : `PL-${String(result.length + 1).padStart(3, '0')}`;
-          // Look up canonical status from students prop
-          // Row computed status takes priority: if the placement row is Completed (end date elapsed),
-          // the badge MUST show Placement Completed — never trust a stale backend canonical value.
-          const isApptRowCompleted = status === 'Completed' || status === 'Placement Completed';
-          const isApptRowStarted = !isApptRowCompleted && (status === 'Placement Started');
-          const canonForAppt = isApptRowCompleted
-            ? 'Placement Completed'
-            : isApptRowStarted
-              ? (stuRecord?.canonicalStatus === 'Placement Completed' ? 'Placement Completed' : 'Placement Started')
-              : (stuRecord?.canonicalStatus || stuRecord?.canonicalPlacementStatus || appt.studentCanonicalStatus || stuRecord?.placementStatus || 'Awaiting');
+          const canonForAppt = appt.studentCanonicalStatus || stuRecord?.canonicalStatus || stuRecord?.placementStatus || 'Awaiting';
           result.push({
             id: uniqueId,
             intId: cleanedApptId,
@@ -822,10 +760,10 @@ export default function WorkflowStep4Internships({
       stu?.availabilityTo,
       { requireCompleteSchedule: true }
     );
-    setCommencementForm({
+    setCommencementForm(prev => ({
       startDate: newStart,
-      endDate: computedEnd || ''
-    });
+      endDate: prev.endDate || computedEnd || '',
+    }));
   };
 
   const handleSaveCommencement = async () => {
@@ -837,22 +775,9 @@ export default function WorkflowStep4Internships({
     }
     setIsSavingCommencement(true);
     try {
-      const now = new Date();
-      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const endParsed = commencementForm.endDate ? new Date(commencementForm.endDate) : null;
-      const isEndElapsed = endParsed && !isNaN(endParsed.getTime()) && endParsed < todayStart;
-      const derivedPlacementStatus = isEndElapsed ? 'Completed' : (commencementForm.startDate ? 'Placement Started' : 'Waiting to Join');
-
       await onUpdateInternship(dbId, {
-        student: commencementItem.student,
-        studentId: commencementItem.studentId,
-        company: commencementItem.company,
-        title: commencementItem.title,
         start: commencementForm.startDate,
-        commencementDate: commencementForm.startDate,
         end: commencementForm.endDate,
-        expectedCompletionDate: commencementForm.endDate,
-        status: derivedPlacementStatus,
       });
       showToast('Commencement & Expected Completion Date updated!');
       setCommencementItem(null);
@@ -1232,11 +1157,7 @@ export default function WorkflowStep4Internships({
                           <div>
                             <div className="flex items-center space-x-1.5 flex-wrap">
                               <p className="font-bold text-slate-900">{item.student}</p>
-                              <CanonicalStatusBadge status={
-                                (item.status === 'Completed' || item.status === 'Placement Completed')
-                                  ? 'Placement Completed'
-                                  : (item.studentCanonicalStatus || item.canonicalStatus || 'Awaiting')
-                              } size="xs" />
+                              <CanonicalStatusBadge status={item.studentCanonicalStatus || item.canonicalStatus || 'Awaiting'} size="xs" />
                               {isStudentOnline(item.studentId, item.student) && (
                                 <span className="text-[9px] font-semibold text-emerald-600 bg-emerald-50 px-1 py-0.2 rounded border border-emerald-200 inline-flex items-center">
                                   ● Online
@@ -1504,11 +1425,7 @@ export default function WorkflowStep4Internships({
               <div>
                 <div className="flex items-center space-x-1.5 flex-wrap">
                   <p className="font-bold text-white text-xs">{selectedInternship.student}</p>
-                  <CanonicalStatusBadge status={
-                    (selectedInternship.status === 'Completed' || selectedInternship.status === 'Placement Completed')
-                      ? 'Placement Completed'
-                      : (selectedInternship.studentCanonicalStatus || selectedInternship.canonicalStatus || 'Awaiting')
-                  } size="xs" />
+                  <CanonicalStatusBadge status={selectedInternship.studentCanonicalStatus || selectedInternship.canonicalStatus || 'Awaiting'} size="xs" />
                   {isStudentOnline(selectedInternship.studentId, selectedInternship.student) && (
                     <span className="px-1.5 py-0.2 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-bold rounded-full">
                       ● Online
@@ -1773,7 +1690,7 @@ export default function WorkflowStep4Internships({
                 <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Placement Status</label>
                 <select
                   value={editIntForm.status}
-                  onChange={e => setEditIntForm(p => ({ ...p, status: e.target.value }))}
+                  onChange={e => setEditIntForm(p => ({ ...p, status: e.target.value, statusEdited: true }))}
                   className="w-full px-3 py-2 border border-slate-200 rounded-xl focus:outline-none focus:border-blue-500 bg-white text-xs"
                 >
                   {['Appointment Successful', 'Waiting to Join', 'Placement Started', 'Placement Completed', 'Student Withdraw', 'Student Missed Appointment', 'Industry Rejected'].map(s => (
@@ -1833,7 +1750,7 @@ export default function WorkflowStep4Internships({
                       company: editIntForm.company || editInternship.company,
                       title: editIntForm.title || editInternship.title,
                       // Editable fields
-                      status: editIntForm.status,
+                      ...(editIntForm.statusEdited ? { status: editIntForm.status } : {}),
                       notes: editIntForm.notes,
                     });
                     showToast('Placement updated successfully');

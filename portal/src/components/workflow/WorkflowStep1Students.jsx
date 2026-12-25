@@ -1728,17 +1728,7 @@ export default function WorkflowStep1Students({
                     </td>
                     <td className="p-4">
                       {(() => {
-                        const isSnoozedOrInactive = Boolean(
-                          snoozedStudentIds[stu.id] ||
-                          snoozedStudentIds[stu.studentId] ||
-                          stu.snoozed ||
-                          reqValue === 'Snooze' ||
-                          reqValue === 'Inactive' ||
-                          stu.internshipPriority === 'Snooze' ||
-                          stu.internshipPriority === 'Inactive' ||
-                          stu.status === 'Inactive'
-                        );
-                        const statusVal = isSnoozedOrInactive ? 'N/A' : (stu.canonicalStatus || stu.placementStatus || 'Awaiting');
+                        const statusVal = stu.canonicalStatus || stu.placementStatus || 'Awaiting';
                         return (
                           <div className="flex flex-col gap-0.5">
                             <CanonicalStatusBadge status={statusVal} />
@@ -2117,9 +2107,7 @@ export default function WorkflowStep1Students({
                         </span>
                         <CanonicalStatusBadge
                           status={
-                            (snoozedStudentIds[selectedStudent.id] || selectedStudent.snoozed || getStudentPriority(selectedStudent) === 'Snooze' || getStudentPriority(selectedStudent) === 'Inactive' || selectedStudent.internshipPriority === 'Snooze' || selectedStudent.internshipPriority === 'Inactive' || selectedStudent.status === 'Inactive')
-                              ? 'N/A'
-                              : (selectedStudent.canonicalStatus || selectedStudent.placementStatus || 'Awaiting')
+                            selectedStudent.canonicalStatus || selectedStudent.placementStatus || 'Awaiting'
                           }
                           size="xs"
                         />

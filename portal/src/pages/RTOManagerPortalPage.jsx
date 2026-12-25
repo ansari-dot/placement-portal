@@ -1,3 +1,5 @@
+import { PLACEMENT_DATA_CHANGED } from '../api/placementEvents';
+import { PLACEMENT_STATUSES } from '../constants/placementStatus.constants';
 import React, { useState, useEffect, useMemo } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import Sidebar from '../components/common/Sidebar';
@@ -56,6 +58,7 @@ export default function RTOManagerPortalPage() {
   const [loading, setLoading] = useState(true);
 
   // Filters & Search
+  const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [courseFilter, setCourseFilter] = useState('All');
@@ -72,6 +75,23 @@ export default function RTOManagerPortalPage() {
 
   useEffect(() => {
     loadAllRTOData();
+    const refresh = async () => {
+      try {
+        const result = await fetchStudents();
+        const next = result?.data ?? result;
+        if (!Array.isArray(next)) return;
+        setStudents(next);
+        setSelectedStudent(prev => prev && next.find(s => (s.id || s._id) === (prev.id || prev._id)));
+      } catch {
+        toast.error('Unable to refresh students.');
+      }
+    };
+    window.addEventListener(PLACEMENT_DATA_CHANGED, refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.removeEventListener(PLACEMENT_DATA_CHANGED, refresh);
+      window.removeEventListener('focus', refresh);
+    };
   }, []);
 
   const loadAllRTOData = async () => {
@@ -231,6 +251,10 @@ export default function RTOManagerPortalPage() {
   }, [students, search, statusFilter, courseFilter]);
 
   // Metrics for KPI Cards
+  const pageSize = 25;
+  const pageCount = Math.max(1, Math.ceil(filteredStudents.length / pageSize));
+  const currentPage = Math.min(page, pageCount);
+  const pageStudents = filteredStudents.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   const totalEnrolled = students.length;
   const orientationScheduled = myAppointments.length;
   const activePlacements = students.filter((s) =>
@@ -739,7 +763,7 @@ export default function RTOManagerPortalPage() {
                   <input
                     type="text"
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
+                    onChange={(e) => { setSearch(e.target.value); setPage(1); }}
                     placeholder="Search student name, ID, course..."
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-10 pr-3.5 py-2 text-xs text-slate-800 outline-none focus:border-blue-500"
                   />
@@ -750,7 +774,7 @@ export default function RTOManagerPortalPage() {
                     <Filter className="w-3.5 h-3.5 text-slate-400" />
                     <select
                       value={courseFilter}
-                      onChange={(e) => setCourseFilter(e.target.value)}
+                      onChange={(e) => { setCourseFilter(e.target.value); setPage(1); }}
                       className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-700 outline-none focus:border-blue-500 cursor-pointer"
                     >
                       <option value="All">All Courses</option>
@@ -764,16 +788,11 @@ export default function RTOManagerPortalPage() {
 
                   <select
                     value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value)}
+                    onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
                     className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-700 outline-none focus:border-blue-500 cursor-pointer"
                   >
                     <option value="All">All Statuses</option>
-                    <option value="Awaiting">Awaiting / Onboarding</option>
-                    <option value="In Progress">In Progress (Sourcing)</option>
-                    <option value="Appointment Scheduled">Appointment Scheduled</option>
-                    <option value="Appointment Successful">Appointment Successful</option>
-                    <option value="Placement Started">Placement Started</option>
-                    <option value="Placement Completed">Placement Completed</option>
+                    {PLACEMENT_STATUSES.map(status => <option key={status}>{status}</option>)}
                   </select>
                 </div>
               </div>
@@ -817,7 +836,7 @@ export default function RTOManagerPortalPage() {
                           </td>
                         </tr>
                       ) : (
-                        filteredStudents.map((s) => {
+                        pageStudents.map((s) => {
                           const hasPolice = Boolean(s.policeCheckDoc);
                           const hasWwcc = Boolean(s.wwccDoc);
                           const hasNdis = Boolean(s.ndisDoc);
@@ -879,6 +898,8 @@ export default function RTOManagerPortalPage() {
                                 >
                                   Details
                                 </button>
+                                <Link className="ml-2 text-xs font-semibold text-blue-700" to={'/students/' + (s.id || s._id) + '/view'}>Profile</Link>
+                                <Link className="ml-2 text-xs font-semibold text-blue-700" to={'/students/' + (s.id || s._id) + '/edit'}>Edit</Link>
                               </td>
                             </tr>
                           );
@@ -887,6 +908,13 @@ export default function RTOManagerPortalPage() {
                     </tbody>
                   </table>
                 </div>
+                {pageCount > 1 && (
+                  <nav aria-label="Student pages" className="flex justify-end items-center gap-4 p-4 text-xs text-slate-600">
+                    <button disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)} className="disabled:opacity-40">Previous</button>
+                    <span>Page {currentPage} of {pageCount}</span>
+                    <button disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)} className="disabled:opacity-40">Next</button>
+                  </nav>
+                )}
               </div>
             </div>
           )}
@@ -1305,7 +1333,7 @@ export default function RTOManagerPortalPage() {
                   <input
                     type="text"
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
+                    onChange={(e) => { setSearch(e.target.value); setPage(1); }}
                     placeholder="Search by invoice #, student name..."
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-10 pr-3.5 py-2 text-xs text-slate-800 outline-none focus:border-blue-500"
                   />

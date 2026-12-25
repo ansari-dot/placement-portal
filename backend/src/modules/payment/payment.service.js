@@ -1,9 +1,10 @@
+import { applyStatus, loadStatusMap, statusFields, workflowFields } from '../student/currentPlacement.service.js';
 import mongoose from 'mongoose';
 import PaymentModel from './payment.model.js';
 import StudentModel from '../student/student.model.js';
 import RtoModel from '../rto/rto.model.js';
 import WorkflowModel from '../workflow/workflow.model.js';
-import { buildCanonicalStatusMap, resolveCanonicalStudentStatus } from '../student/canonicalStatus.service.js';
+import { buildCanonicalStatusMap, indexStudentWorkflows } from '../student/canonicalStatus.service.js';
 import { getNextSequence } from '../invoice/counter.model.js';
 import { sendPaymentInvoiceEmail } from '../email/email.service.js';
 import { acquireDistributedLock, releaseDistributedLock } from '../../core/utils/distributedLock.js';
@@ -117,201 +118,27 @@ export const syncChargeableStudents = async () => {
   }
 
   try {
-    // 0. Deduplicate duplicate payment entries & purge orphaned payment records for deleted students
-    const [allPayments, existingStudents] = await Promise.all([
-      PaymentModel.find().sort({ updatedAt: -1 }).lean(),
-      StudentModel.find({}, { _id: 1, studentId: 1 }).lean(),
+    // Payment synchronisation must not delete records or change student ownership/status.
+    const [allPayments, allStudents, workflows] = await Promise.all([
+      PaymentModel.find().sort({ updatedAt: 1 }).lean(),
+      StudentModel.find({}, statusFields).lean(),
+      WorkflowModel.find({}, workflowFields).lean(),
     ]);
-
-    const validStudentKeys = new Set();
-    existingStudents.forEach((stu) => {
-      if (stu._id) validStudentKeys.add(String(stu._id));
-      if (stu.studentId) validStudentKeys.add(String(stu.studentId));
-    });
-
-    const seenKeys = new Set();
-    const idsToRemove = [];
-
-    for (const p of allPayments) {
-      const studentDbId = p.student ? String(p.student) : null;
-      const studentBizId = p.studentId ? String(p.studentId) : null;
-
-      const isStudentValid =
-        (studentDbId && validStudentKeys.has(studentDbId)) ||
-        (studentBizId && validStudentKeys.has(studentBizId));
-
-      if (!isStudentValid) {
-        idsToRemove.push(p._id);
-      } else {
-        const studentKey = studentDbId || studentBizId;
-        if (seenKeys.has(studentKey)) {
-          idsToRemove.push(p._id);
-        } else {
-          seenKeys.add(studentKey);
-        }
-      }
-    }
-
-    if (idsToRemove.length > 0) {
-      await PaymentModel.deleteMany({ _id: { $in: idsToRemove } });
-    }
-
-    // 1. Auto-sync / derive student placementStatus from live Workflow & Appointment/Internship models
-    let requestsByStudent = new Map();
+    const statuses = buildCanonicalStatusMap(allStudents, workflows);
+    const groups = indexStudentWorkflows(allStudents, workflows);
+    const requestsByStudent = new Map();
     const chargeableFromEventsDbIds = [];
     const chargeableFromEventsBizIds = [];
-    try {
-      const workflowModule = await import('../workflow/workflow.model.js');
-      const WorkflowModel = workflowModule.default;
-      const AppointmentModel = workflowModule.AppointmentModel;
-      const InternshipModel = workflowModule.InternshipModel;
-
-      const [workflows, standaloneAppts, standaloneInts, allStudents] = await Promise.all([
-        WorkflowModel.find({}, { requests: 1, appointments: 1, internships: 1 }).lean(),
-        AppointmentModel.find().lean(),
-        InternshipModel.find().lean(),
-        StudentModel.find(
-          {},
-          {
-            _id: 1,
-            studentId: 1,
-            firstName: 1,
-            lastName: 1,
-            assignedRto: 1,
-            courseQualification: 1,
-            courses: 1,
-            placementStatus: 1,
-            studentType: 1,
-            independentFee: 1,
-            snoozed: 1,
-            internshipPriority: 1,
-            status: 1,
-          }
-        ).lean(),
-      ]);
-
-      const allWorkflowAppts = [
-        ...workflows.flatMap((wf) => wf.appointments || []),
-        ...standaloneAppts,
-      ];
-      const allWorkflowInts = [
-        ...workflows.flatMap((wf) => wf.internships || []),
-        ...standaloneInts,
-      ];
-      const allWorkflowRequests = workflows.flatMap((wf) => wf.requests || []);
-
-      allWorkflowRequests.forEach((r) => {
-        const keys = [
-          r.studentId ? String(r.studentId).trim() : null,
-          r._id ? String(r._id).trim() : null,
-          r.student ? String(r.student).trim().toLowerCase() : null,
-        ].filter(Boolean);
-        keys.forEach((k) => {
-          if (!requestsByStudent.has(k)) requestsByStudent.set(k, []);
-          requestsByStudent.get(k).push(r);
-        });
-      });
-
-      const apptsByStudent = new Map();
-      allWorkflowAppts.forEach((a) => {
-        const keys = [
-          a.studentId ? String(a.studentId).trim() : null,
-          a._id ? String(a._id).trim() : null,
-          a.student ? String(a.student).trim().toLowerCase() : null,
-        ].filter(Boolean);
-        keys.forEach((k) => {
-          if (!apptsByStudent.has(k)) apptsByStudent.set(k, []);
-          apptsByStudent.get(k).push(a);
-        });
-      });
-
-      const intsByStudent = new Map();
-      allWorkflowInts.forEach((i) => {
-        const keys = [
-          i.studentId ? String(i.studentId).trim() : null,
-          i._id ? String(i._id).trim() : null,
-          i.student ? String(i.student).trim().toLowerCase() : null,
-        ].filter(Boolean);
-        keys.forEach((k) => {
-          if (!intsByStudent.has(k)) intsByStudent.set(k, []);
-          intsByStudent.get(k).push(i);
-        });
-      });
-
-      const statusSyncOps = [];
-
-      for (const stu of allStudents) {
-        const keyId = String(stu.studentId || '').trim();
-        const keyMongo = String(stu._id || '').trim();
-        const fullName = `${stu.firstName || ''} ${stu.lastName || ''}`.trim().toLowerCase();
-        const keyName = String(stu.name || fullName).trim().toLowerCase();
-
-        const studentReqs = [
-          ...(keyId ? (requestsByStudent.get(keyId) || []) : []),
-          ...(keyMongo ? (requestsByStudent.get(keyMongo) || []) : []),
-          ...(keyName ? (requestsByStudent.get(keyName) || []) : []),
-          ...(fullName ? (requestsByStudent.get(fullName) || []) : []),
-        ];
-        const hasSnoozeReq = studentReqs.some((r) => r.priority === 'Snooze');
-        const hasInactiveReq = studentReqs.some((r) => r.priority === 'Inactive');
-        const isSnoozedOrInactive =
-          stu.snoozed === true ||
-          stu.internshipPriority === 'Snooze' ||
-          stu.internshipPriority === 'Inactive' ||
-          stu.status === 'Inactive' ||
-          hasSnoozeReq ||
-          hasInactiveReq;
-
-        const studentAppts = [
-          ...(keyId ? (apptsByStudent.get(keyId) || []) : []),
-          ...(keyMongo ? (apptsByStudent.get(keyMongo) || []) : []),
-          ...(keyName ? (apptsByStudent.get(keyName) || []) : []),
-          ...(fullName ? (apptsByStudent.get(fullName) || []) : []),
-        ];
-        const studentInts = [
-          ...(keyId ? (intsByStudent.get(keyId) || []) : []),
-          ...(keyMongo ? (intsByStudent.get(keyMongo) || []) : []),
-          ...(keyName ? (intsByStudent.get(keyName) || []) : []),
-          ...(fullName ? (intsByStudent.get(fullName) || []) : []),
-        ];
-
-        // Dynamically resolve authoritative canonical status using unified canonical status engine
-        const canonResolution = resolveCanonicalStudentStatus(stu, {
-          requests: studentReqs,
-          appointments: studentAppts,
-          internships: studentInts,
-        });
-        const derivedStatus = canonResolution?.canonicalStatus || null;
-
-        // Track students who had a successful appointment or reached placement even if later snoozed or inactive
-        const hadSuccessfulApptOrPlacement =
-          studentInts.length > 0 ||
-          studentAppts.some(
-            (a) =>
-              ['Successful', 'Appointment Successful', 'Confirmed', 'Completed', 'Placement Completed', 'Placement Started', 'Active', 'Joined', 'Waiting to Join'].includes(a.status) ||
-              a.appointmentOutcome === 'successful' ||
-              a.appointmentOutcome === 'completed'
-          );
-        if (hadSuccessfulApptOrPlacement) {
-          chargeableFromEventsDbIds.push(stu._id);
-          if (keyId) chargeableFromEventsBizIds.push(keyId);
-        }
-
-        if (!isSnoozedOrInactive && derivedStatus && stu.placementStatus !== derivedStatus) {
-          statusSyncOps.push({
-            updateOne: {
-              filter: { _id: stu._id },
-              update: { $set: { placementStatus: derivedStatus } },
-            },
-          });
-        }
+    for (const student of allStudents) {
+      const group = groups.get(student);
+      requestsByStudent.set(String(student._id), group.requests);
+      if (group.internships.length || group.appointments.some(a =>
+        ['Successful', 'Appointment Successful', 'Confirmed', 'Completed', 'Placement Completed',
+          'Placement Started', 'Active', 'Joined', 'Waiting to Join'].includes(a.status) ||
+        ['successful', 'completed'].includes(a.appointmentOutcome))) {
+        chargeableFromEventsDbIds.push(student._id);
+        if (student.studentId) chargeableFromEventsBizIds.push(student.studentId);
       }
-
-      if (statusSyncOps.length > 0) {
-        await StudentModel.bulkWrite(statusSyncOps);
-      }
-    } catch (syncErr) {
-      logger.warn(`[SyncPayments] Dynamic status sync skipped: ${syncErr.message}`);
     }
 
     // 2. Fetch all eligible students (chargeable placement status OR students with existing payment records OR students who had successful appointment)
@@ -332,7 +159,7 @@ export const syncChargeableStudents = async () => {
 
     if (!eligibleStudents || eligibleStudents.length === 0) return;
 
-    // 2a. Repair students whose assignedRto was wiped — recover from payment record or rtoId
+    // Resolve missing billing labels in memory only.
     const repairCandidates = eligibleStudents.filter(s => !s.assignedRto);
     if (repairCandidates.length > 0) {
       const allRtosForRepair = await RtoModel.find({}, { _id: 1, name: 1 }).lean();
@@ -346,22 +173,14 @@ export const syncChargeableStudents = async () => {
           .filter(p => p.rto && p.rto !== 'Independent Student')
           .map(p => [String(p.student), p.rto])
       );
-      const repairOps = [];
       repairCandidates.forEach(s => {
         const rtoName = (s.rtoId && rtoIdToName.get(String(s.rtoId)))
           || paymentRtoByStudent.get(String(s._id));
         if (rtoName) {
-          repairOps.push({
-            updateOne: {
-              filter: { _id: s._id },
-              update: { $set: { assignedRto: rtoName, studentType: 'RTO Student' } },
-            },
-          });
           s.assignedRto = rtoName;
           s.studentType = 'RTO Student';
         }
       });
-      if (repairOps.length > 0) await StudentModel.bulkWrite(repairOps);
     }
 
     // 3. Fetch all RTOs to resolve pricing efficiently
@@ -373,7 +192,7 @@ export const syncChargeableStudents = async () => {
       if (r.code) rtoMapByCode.set(r.code.trim().toLowerCase(), r);
     });
 
-    const existingPayments = await PaymentModel.find().lean();
+    const existingPayments = allPayments;
     const existingPaymentMap = new Map();
     existingPayments.forEach((p) => {
       if (p.studentId) existingPaymentMap.set(String(p.studentId), p);
@@ -400,6 +219,7 @@ export const syncChargeableStudents = async () => {
 
     for (const stu of eligibleStudents) {
       const stuDbId = String(stu._id || stu.id);
+      stu.placementStatus = statuses.get(stuDbId) || stu.placementStatus;
       const stuBizId = stu.studentId ? String(stu.studentId) : '';
       const stuName =
         [stu.firstName, stu.middleName, stu.lastName].filter(Boolean).join(' ') || stu.name || 'Student';
@@ -590,18 +410,20 @@ export const buildPaymentFilter = (queryParams = {}) => {
     rtoConditions.push({ student: { $in: allowedStudentDbIds } });
   }
   if (Array.isArray(allowedStudentIds) && allowedStudentIds.length > 0) {
-    rtoConditions.push({ studentId: { $in: allowedStudentIds } });
+    rtoConditions.push({ student: null, studentId: { $in: allowedStudentIds } });
   }
-  if (Array.isArray(rtoNames) && rtoNames.length > 0) {
+  // Never expand a scoped query through user-supplied organisation names.
+  const scoped = allowedStudentDbIds !== undefined || allowedStudentIds !== undefined;
+  if (!scoped && Array.isArray(rtoNames) && rtoNames.length > 0) {
     const escapedNames = rtoNames.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     rtoConditions.push({ rto: { $in: escapedNames.map((n) => new RegExp(`^${n}$`, 'i')) } });
-  } else if (rto && rto !== 'All') {
+  } else if (!scoped && rto && rto !== 'All') {
     andClauses.push({ rto: { $regex: rto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } });
   }
 
   if (rtoConditions.length > 0) {
     andClauses.push({ $or: rtoConditions });
-  } else if (allowedStudentDbIds !== undefined || allowedStudentIds !== undefined) {
+  } else if (scoped) {
     andClauses.push({ _id: null });
   }
 
@@ -652,6 +474,17 @@ const SYNC_INTERVAL_MS = 60 * 1000;
 /**
  * Service: Retrieve payment records with filtering, searching, and optional pagination
  */
+async function currentPaymentFilter(query, statuses) {
+  const { placementStatus, ...rest } = query;
+  const base = buildPaymentFilter(rest);
+  if (!placementStatus || placementStatus === 'All') return base;
+  const keys = [...statuses].filter(([, value]) => value === placementStatus).map(([key]) => key);
+  return { $and: [base, { $or: [
+    { student: { $in: keys.filter(k => mongoose.isObjectIdOrHexString(k)) } },
+    { student: null, studentId: { $in: keys } },
+  ] }] };
+}
+
 export const getPaymentsService = async (queryParams = {}) => {
   const now = Date.now();
   if (
@@ -664,32 +497,17 @@ export const getPaymentsService = async (queryParams = {}) => {
   }
 
   const { page, limit } = queryParams;
-  const filter = buildPaymentFilter(queryParams);
+  const statuses = await loadStatusMap();
+  const filter = await currentPaymentFilter(queryParams, statuses);
 
   const queryBuilder = PaymentModel.find(filter).sort({ updatedAt: -1, createdAt: -1 });
 
-  const attachCanonicalStatus = async (paymentList) => {
-    try {
-      const allStudents = await StudentModel.find({}, { studentId: 1, enrollmentId: 1, name: 1, firstName: 1, lastName: 1, status: 1, placementStatus: 1, snoozed: 1, internshipPriority: 1, placementHours: 1, availabilityDays: 1, availabilityFrom: 1, availabilityTo: 1 }).lean();
-      const workflows = await WorkflowModel.find({}, { requests: 1, appointments: 1, internships: 1 }).lean();
-      const statusMap = buildCanonicalStatusMap(allStudents, workflows);
-      paymentList.forEach((p) => {
-        const sName = String(p.studentName || '').trim();
-        const sId = String(p.studentId || '').trim();
-        const sDbId = String(p.student || '').trim();
-        const canon =
-          statusMap.get(sId) ||
-          statusMap.get(sId.toLowerCase()) ||
-          statusMap.get(sDbId) ||
-          statusMap.get(sName) ||
-          statusMap.get(sName.toLowerCase()) ||
-          p.placementStatus;
-        p.studentCanonicalStatus = canon;
-        p.canonicalPlacementStatus = canon;
-        p.canonicalStatus = canon;
-        p.placementStatus = canon;
-      });
-    } catch (_) {}
+  const attachCanonicalStatus = paymentList => {
+    for (const payment of paymentList) {
+      const status = statuses.get(String(payment.student || payment.studentId)) || payment.placementStatus;
+      applyStatus(payment, status);
+      payment.studentCanonicalStatus = status;
+    }
   };
 
   if (page || limit) {
@@ -719,7 +537,8 @@ export const getPaymentsService = async (queryParams = {}) => {
  * Service: Compute summary payment totals
  */
 export const getPaymentTotalsService = async (queryParams = {}) => {
-  const filter = buildPaymentFilter(queryParams);
+  const filter = await currentPaymentFilter(queryParams,
+    queryParams.placementStatus && queryParams.placementStatus !== 'All' ? await loadStatusMap() : null);
   const payments = await PaymentModel.find(filter).lean();
 
   let total100Price = 0;
