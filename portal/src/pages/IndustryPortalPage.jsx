@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import Sidebar from '../components/common/Sidebar';
 import Header from '../components/common/Header';
-import { fetchStudents, updateStudent } from '../api/studentsApi';
+import { fetchStudents, savePlacementForm } from '../api/studentsApi';
 import { fetchMyReviews } from '../api/reviewApi';
 import IndustryAttendanceSection from '../components/industry/IndustryAttendanceSection';
 import ReviewSubmitModal from '../components/review/ReviewSubmitModal';
@@ -95,7 +95,20 @@ export default function IndustryPortalPage() {
         payload.appointmentDate = modalAppointmentDate;
       }
       if (modalAppointmentTime !== (editingStudent.appointmentTime || '')) payload.appointmentTime = modalAppointmentTime;
-      if (Object.keys(payload).length) await updateStudent(sId, payload);
+      if (Object.keys(payload).length) {
+        const { complete, savedDates } = await savePlacementForm(sId, payload);
+        if (!complete) {
+          if (savedDates) {
+            setEditingStudent(savedDates);
+            setModalCommencementDate(savedDates.commencementDate || '');
+            setModalCompletionDate(savedDates.completionDate || '');
+            if (!payload.placementStatus) setModalStatus(savedDates.placementStatus);
+            setStudents(prev => prev.map(s => (s._id || s.id) === sId ? savedDates : s));
+            toast.info('Dates saved. Review and save the remaining changes.');
+          }
+          return;
+        }
+      }
       toast.success(`Placement info for ${editingStudent.name || 'Student'} updated successfully!`);
       await loadAssignedStudents();
       handleCloseModal();

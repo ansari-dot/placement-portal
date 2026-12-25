@@ -42,7 +42,9 @@ const startPlacementAlertScheduler = () => {
 connectDB()
     .then(async () => {
         try {
-            const synced = await StudentService.syncAllWorkflowContactsToStudents();
+            const synced = process.env.SYNC_WORKFLOW_CONTACTS_ON_STARTUP === 'false'
+                ? 0
+                : await StudentService.syncAllWorkflowContactsToStudents();
             if (synced > 0) {
                 console.log(`[WorkflowSync] Synced contacted industries to ${synced} student(s)`);
             }

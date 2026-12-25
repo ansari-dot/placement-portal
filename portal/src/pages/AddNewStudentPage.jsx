@@ -279,7 +279,7 @@ export default function AddNewStudentPage() {
       toast.success(response?.message || 'Student profile created successfully!');
       
       handleCancel();
-      navigate('/my-students');
+      navigate(isRtoManager ? '/my-students?view=students' : '/my-students');
     } catch (err) {
       console.error('Could not save student:', err);
       

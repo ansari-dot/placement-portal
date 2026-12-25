@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useSelector } from 'react-redux';
 import {
@@ -10,7 +10,7 @@ import { toast } from 'react-toastify';
 import Sidebar from '../components/common/Sidebar';
 import Header from '../components/common/Header';
 import { fetchStudentById, updateStudent, uploadStudentDocument, openStudentDocument, isStoredDocument } from '../api/studentsApi';
-import { notifyPlacementDataChanged } from '../api/placementEvents';
+import { notifyPlacementDataChanged, PLACEMENT_DATA_CHANGED } from '../api/placementEvents';
 import { fetchWorkflows, fetchWorkflowById } from '../api/workflowApi';
 import { calculatePlacementEndDate } from '../utils/dateCalculation';
 import { fetchRtos } from '../api/rtoApi';
@@ -86,6 +86,7 @@ export default function StudentViewEditPage() {
 
   // Fetch RTO list for College/RTO dropdown
   useEffect(() => {
+    if (isRtoManager) return;
     fetchRtos()
       .then(res => {
         const list = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
@@ -94,13 +95,16 @@ export default function StudentViewEditPage() {
         setActiveRtos(Array.from(new Set(names)).sort((a, b) => a.localeCompare(b)));
       })
       .catch(() => {});
-  }, []);
+  }, [isRtoManager]);
 
+  const latestRequest = useRef(0);
   const loadStudent = useCallback(async () => {
+    const request = ++latestRequest.current;
     setLoading(true);
     setLoadError(null);
     try {
       const response = await fetchStudentById(id);
+      if (request !== latestRequest.current) return;
       const data = response?.data ?? response ?? {};
       setStudent(data);
 
@@ -137,7 +141,7 @@ export default function StudentViewEditPage() {
       // Defaults
       if (!populated.availabilityFrom) populated.availabilityFrom = '09:00 AM';
       if (!populated.availabilityTo)   populated.availabilityTo   = '05:00 PM';
-      if (!populated.country)          populated.country          = 'Australia';
+      if (!isRtoManager && !populated.country)          populated.country          = 'Australia';
       if (typeof populated.availabilityDays !== 'object' || populated.availabilityDays === null) {
         populated.availabilityDays = {};
       }
@@ -155,8 +159,8 @@ export default function StudentViewEditPage() {
 
       // Load contacted industries + internship ending info from workflow
       try {
-        const wfResult = await fetchWorkflows();
-        const workflows = wfResult.data || [];
+        // RTO profiles already carry the current placement dates from the scoped student API.
+        const workflows = isRtoManager ? [] : (await fetchWorkflows()).data || [];
         const studentContacts = Array.isArray(data.contactedIndustries) ? [...data.contactedIndustries] : [];
         const studentName = `${data.firstName || ''} ${data.lastName || ''}`.trim() || data.name;
         const dbId = data.id || data._id;
@@ -212,7 +216,8 @@ export default function StudentViewEditPage() {
           studentAppts[0];
 
         // Use the actual stored expectedCompletionDate — never estimate from appointment date
-        const endDateStr = activeAppt?.expectedCompletionDate || activeAppt?.commencementDate
+        const endDateStr = isRtoManager ? data.completionDate
+          : activeAppt?.expectedCompletionDate || activeAppt?.commencementDate
           ? (() => {
               // If only commencementDate is available, calculate from student hours + availability
               if (!activeAppt.expectedCompletionDate && activeAppt.commencementDate) {
@@ -228,7 +233,8 @@ export default function StudentViewEditPage() {
             })()
           : null;
 
-        if (endDateStr) {
+        const placement = data.canonicalStatus || data.placementStatus;
+        if (endDateStr && (!isRtoManager || ['Placement Started', 'Placement Completed'].includes(placement))) {
           // Parse as local noon to avoid UTC boundary flipping the day
           const parts = String(endDateStr).split('T')[0].split('-').map(Number);
           const endDate = parts.length === 3
@@ -238,14 +244,14 @@ export default function StudentViewEditPage() {
           const diffMs = endDate.getTime() - Date.now();
           const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
 
-          if (diffDays <= 0) {
-            setInternshipEndingInfo({ type: 'ended', label: 'Ended', company: activeAppt.company });
-          } else if (diffDays <= 49) {
+          if (isRtoManager ? placement === 'Placement Completed' : diffDays <= 0) {
+            setInternshipEndingInfo({ type: 'ended', label: 'Ended', company: activeAppt?.company });
+          } else if (diffDays > 0 && diffDays <= 49) {
             const weeksLeft = Math.ceil(diffDays / 7);
             const label = diffDays <= 7
               ? `${diffDays} day${diffDays === 1 ? '' : 's'}`
               : `${weeksLeft} week${weeksLeft === 1 ? '' : 's'}`;
-            setInternshipEndingInfo({ type: 'ending_soon', diffDays, weeksLeft, label, company: activeAppt.company });
+            setInternshipEndingInfo({ type: 'ending_soon', diffDays, weeksLeft, label, company: activeAppt?.company });
           } else {
             setInternshipEndingInfo(null);
           }
@@ -257,14 +263,26 @@ export default function StudentViewEditPage() {
       }
 
     } catch (err) {
+      if (request !== latestRequest.current) return;
       console.error('Could not load student:', err);
       setLoadError(err?.response?.data?.message || 'Could not load student details. Please try again.');
     } finally {
-      setLoading(false);
+      if (request === latestRequest.current) setLoading(false);
     }
-  }, [id]);
+  }, [id, isRtoManager]);
 
-  useEffect(() => { loadStudent(); }, [loadStudent]);
+  const refreshProfile = isRtoManager && !isEdit;
+  useEffect(() => {
+    loadStudent();
+    // An in-progress edit must keep its unsaved values when the tab regains focus.
+    if (!refreshProfile) return;
+    window.addEventListener(PLACEMENT_DATA_CHANGED, loadStudent);
+    window.addEventListener('focus', loadStudent);
+    return () => {
+      window.removeEventListener(PLACEMENT_DATA_CHANGED, loadStudent);
+      window.removeEventListener('focus', loadStudent);
+    };
+  }, [loadStudent, refreshProfile]);
 
   const updateField = (field, value) => {
     setFormData(prev => ({ ...prev, [field]: value }));
@@ -705,7 +723,8 @@ export default function StudentViewEditPage() {
                     <label className="block text-[11px] font-semibold text-slate-500 mb-1">Country <span className="text-rose-500">*</span></label>
                     {isEdit ? (
                       <div className="relative">
-                        <select value={formData.country || 'Australia'} onChange={e => updateField('country', e.target.value)} className={selectCls}>
+                        <select value={formData.country || (isRtoManager ? '' : 'Australia')} onChange={e => updateField('country', e.target.value)} className={selectCls}>
+                          {isRtoManager && !formData.country && <option value="">Select country</option>}
                           <option value="Australia">Australia</option>
                           <option value="New Zealand">New Zealand</option>
                           <option value="Other">Other</option>

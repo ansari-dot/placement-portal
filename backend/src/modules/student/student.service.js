@@ -8,6 +8,7 @@ import { purgeStudentFromWorkflows } from '../workflow/workflow.service.js';
 import { sanitizeStudentDataForRole } from '../../core/utils/rbacSanitizer.js';
 import { getStudentQueryScope, isRtoUser, resolveRto } from '../../core/utils/rbacScope.js';
 import {
+  AppError,
   BadRequestError,
   NotFoundError,
   ForbiddenError,
@@ -457,36 +458,6 @@ export class StudentService {
       }
     }
 
-    // If assignedRto or institute is provided, auto-resolve rtoId or dynamically register new RTO
-    const cleanRtoName = (studentData.assignedRto || studentData.institute || '').trim();
-    if (cleanRtoName && cleanRtoName !== 'Independent Student' && cleanRtoName !== 'Unassigned') {
-      try {
-        const escaped = cleanRtoName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const matchedRto = await RtoModel.findOne({
-          name: { $regex: `^${escaped}$`, $options: 'i' },
-        });
-        if (matchedRto) {
-          studentData.assignedRto = matchedRto.name;
-          studentData.institute = matchedRto.name;
-          studentData.rtoId = matchedRto._id;
-        } else {
-          try {
-            const newRto = await RtoModel.create({
-              name: cleanRtoName,
-              status: 'Active',
-              shortDescription: `Registered via student profile update (${studentData.studentType || 'Student'})`,
-            });
-            studentData.assignedRto = newRto.name;
-            studentData.institute = newRto.name;
-            studentData.rtoId = newRto._id;
-          } catch (_) {
-            studentData.assignedRto = cleanRtoName;
-            studentData.institute = cleanRtoName;
-          }
-        }
-      } catch (_) {}
-    }
-
     // Enforce placementStatus: Snooze and Inactive students must strictly be 'N/A'
     if (
       studentData.snoozed === true ||
@@ -540,6 +511,48 @@ export class StudentService {
         }
       }
     }
+    // On standalone MongoDB a mixed write cannot be atomic. Refuse before
+    // any write (including automatic organisation registration). Never retry
+    // a failed transaction as two independent writes.
+    const mixedEdit = saveDates && Object.keys(studentData).length > 0;
+    if (mixedEdit) {
+      const hello = await mongoose.connection.db.admin().command({ hello: 1 });
+      if (!hello.setName && hello.msg !== 'isdbgrid') {
+        throw new AppError('Save placement dates separately from other changes. Nothing was saved.', 409,
+          { code: 'SEPARATE_PLACEMENT_DATES' });
+      }
+    }
+
+    // If assignedRto or institute is provided, auto-resolve rtoId or dynamically register new RTO
+    const cleanRtoName = (studentData.assignedRto || studentData.institute || '').trim();
+    if (cleanRtoName && cleanRtoName !== 'Independent Student' && cleanRtoName !== 'Unassigned') {
+      try {
+        const escaped = cleanRtoName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const matchedRto = await RtoModel.findOne({
+          name: { $regex: `^${escaped}$`, $options: 'i' },
+        });
+        if (matchedRto) {
+          studentData.assignedRto = matchedRto.name;
+          studentData.institute = matchedRto.name;
+          studentData.rtoId = matchedRto._id;
+        } else {
+          try {
+            const newRto = await RtoModel.create({
+              name: cleanRtoName,
+              status: 'Active',
+              shortDescription: `Registered via student profile update (${studentData.studentType || 'Student'})`,
+            });
+            studentData.assignedRto = newRto.name;
+            studentData.institute = newRto.name;
+            studentData.rtoId = newRto._id;
+          } catch (_) {
+            studentData.assignedRto = cleanRtoName;
+            studentData.institute = cleanRtoName;
+          }
+        }
+      } catch (_) {}
+    }
+
     const saveProfile = async session => {
       if (saveDates) await saveDates(session);
       if (!Object.keys(studentData).length) return target;
@@ -551,7 +564,7 @@ export class StudentService {
     };
     // Date-only edits are one atomic workflow update. Mixed profile edits
     // require a transaction so a profile failure cannot commit only the dates.
-    const student = saveDates && Object.keys(studentData).length
+    const student = mixedEdit
       ? await mongoose.connection.transaction(saveProfile)
       : await saveProfile(null);
     if (hasDates && !Object.keys(studentData).length) {

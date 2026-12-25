@@ -33,6 +33,25 @@ export const updateStudent = async (id, studentData) => {
   return response.data;
 };
 
+// Only a pre-write conflict can offer this choice. Network errors and
+// concurrency conflicts must never cause a second submission.
+export const savePlacementForm = async (id, payload) => {
+  try {
+    await updateStudent(id, payload);
+    return { complete: true };
+  } catch (error) {
+    if (error.response?.status !== 409 ||
+        error.response.data?.details?.code !== 'SEPARATE_PLACEMENT_DATES') throw error;
+    if (!window.confirm('Placement dates must be saved separately. Save only the dates now? Review the other changes and click Save again to apply them.')) {
+      return { complete: false };
+    }
+    const dates = Object.fromEntries(Object.entries(payload)
+      .filter(([key]) => key === 'commencementDate' || key === 'completionDate'));
+    const response = await updateStudent(id, dates);
+    return { complete: false, savedDates: response.data };
+  }
+};
+
 // Assign (or unassign) a coordinator to a student
 export const assignCoordinator = async (studentId, coordinatorId, coordinatorName) => {
   const response = await api.patch(`/students/${studentId}/assign-coordinator`, {
