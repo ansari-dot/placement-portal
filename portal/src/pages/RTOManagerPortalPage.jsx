@@ -56,6 +56,10 @@ export default function RTOManagerPortalPage() {
   const [rtoProfile, setRtoProfile] = useState(null);
   const [myReviews, setMyReviews] = useState([]);
   const [loading, setLoading] = useState(true);
+  const showingStudents = currentView === 'students';
+  const [retry, setRetry] = useState(0);
+  const [studentError, setStudentError] = useState(false);
+  const [invoiceSearch, setInvoiceSearch] = useState('');
 
   // Filters & Search
   const [page, setPage] = useState(1);
@@ -75,30 +79,47 @@ export default function RTOManagerPortalPage() {
 
   useEffect(() => {
     loadAllRTOData();
+  }, []);
+
+  // Student access must not wait for invoices, reviews or attendance.
+  useEffect(() => {
+    let latest = 0;
     const refresh = async () => {
+      const request = ++latest;
       try {
         const result = await fetchStudents();
-        const next = result?.data ?? result;
-        if (!Array.isArray(next)) return;
+        if (request !== latest) return;
+        const rows = result?.data ?? result;
+        if (!Array.isArray(rows)) throw new Error('Invalid student list');
+        const next = rows.map(s => ({
+          ...s, placementStatus: s.canonicalStatus || s.placementStatus || 'Awaiting',
+        }));
         setStudents(next);
+        setStudentError(false);
         setSelectedStudent(prev => prev && next.find(s => (s.id || s._id) === (prev.id || prev._id)));
       } catch {
+        if (request !== latest) return;
+        setStudentError(true);
+        setStudents([]);
+        setSelectedStudent(null);
         toast.error('Unable to refresh students.');
+      } finally {
+        if (request === latest) setLoading(false);
       }
     };
+    refresh();
     window.addEventListener(PLACEMENT_DATA_CHANGED, refresh);
     window.addEventListener('focus', refresh);
     return () => {
+      latest++;
       window.removeEventListener(PLACEMENT_DATA_CHANGED, refresh);
       window.removeEventListener('focus', refresh);
     };
-  }, []);
+  }, [showingStudents, retry]);
 
   const loadAllRTOData = async () => {
-    setLoading(true);
     try {
       const [
-        studentsRes,
         workflowsRes,
         paymentsRes,
         totalsRes,
@@ -106,7 +127,6 @@ export default function RTOManagerPortalPage() {
         reviewsRes,
         attendanceRes,
       ] = await Promise.allSettled([
-        fetchStudents(),
         fetchWorkflows(),
         fetchPayments(),
         fetchPaymentTotals(),
@@ -115,10 +135,6 @@ export default function RTOManagerPortalPage() {
         fetchAttendanceRecords(),
       ]);
 
-      if (studentsRes.status === 'fulfilled') {
-        const list = studentsRes.value?.data ?? studentsRes.value ?? [];
-        setStudents(Array.isArray(list) ? list : []);
-      }
       if (workflowsRes.status === 'fulfilled') {
         const wfList = workflowsRes.value?.data ?? workflowsRes.value ?? [];
         setWorkflows(Array.isArray(wfList) ? wfList : []);
@@ -154,8 +170,6 @@ export default function RTOManagerPortalPage() {
     } catch (err) {
       console.error('Error loading RTO portal data:', err);
       toast.error('Unable to sync complete RTO records.');
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -236,7 +250,7 @@ export default function RTOManagerPortalPage() {
         const matchesSearch = !q || sName.includes(q) || sId.includes(q) || sCourse.includes(q);
         const matchesStatus =
           statusFilter === 'All' ||
-          (s.placementStatus || s.status || '').toLowerCase() === statusFilter.toLowerCase();
+          s.placementStatus.toLowerCase() === statusFilter.toLowerCase();
         const matchesCourse =
           courseFilter === 'All' ||
           (s.course || s.courseQualification || '').toLowerCase() === courseFilter.toLowerCase();
@@ -258,10 +272,10 @@ export default function RTOManagerPortalPage() {
   const totalEnrolled = students.length;
   const orientationScheduled = myAppointments.length;
   const activePlacements = students.filter((s) =>
-    ['Placement Started', 'Joined', 'Active'].includes(s.placementStatus || s.status)
+    ['Placement Started', 'Joined', 'Active'].includes(s.placementStatus)
   ).length;
   const completedPlacements = students.filter((s) =>
-    ['Placement Completed', 'Completed'].includes(s.placementStatus || s.status)
+    ['Placement Completed', 'Completed'].includes(s.placementStatus)
   ).length;
 
   // Compliance summary
@@ -286,21 +300,21 @@ export default function RTOManagerPortalPage() {
   const pipelineStages = useMemo(() => {
     return {
       enrolled: students.filter((s) =>
-        ['Awaiting', 'Inactive', 'Enrolled'].includes(s.placementStatus || s.status || 'Awaiting')
+        ['Awaiting', 'Inactive', 'Enrolled'].includes(s.placementStatus)
       ),
       sourcing: students.filter((s) =>
-        ['In Progress', 'Industry Contacted', 'Sourcing'].includes(s.placementStatus || s.status)
+        ['In Progress', 'Industry Contacted', 'Sourcing'].includes(s.placementStatus)
       ),
       interview: students.filter((s) =>
         ['Appointment Scheduled', 'Orientation Scheduled', 'Appointment Successful'].includes(
-          s.placementStatus || s.status
+          s.placementStatus
         )
       ),
       active: students.filter((s) =>
-        ['Placement Started', 'Joined', 'Active'].includes(s.placementStatus || s.status)
+        ['Placement Started', 'Joined', 'Active'].includes(s.placementStatus)
       ),
       completed: students.filter((s) =>
-        ['Placement Completed', 'Completed'].includes(s.placementStatus || s.status)
+        ['Placement Completed', 'Completed'].includes(s.placementStatus)
       ),
     };
   }, [students]);
@@ -308,7 +322,7 @@ export default function RTOManagerPortalPage() {
   // Filtered Invoices
   const filteredInvoices = useMemo(() => {
     return payments.filter((pay) => {
-      const q = search.toLowerCase().trim();
+      const q = invoiceSearch.toLowerCase().trim();
       const matchesSearch =
         !q ||
         (pay.invoiceNumber && pay.invoiceNumber.toLowerCase().includes(q)) ||
@@ -325,7 +339,7 @@ export default function RTOManagerPortalPage() {
 
       return matchesSearch && matchesFilter;
     });
-  }, [payments, search, invoiceFilter]);
+  }, [payments, invoiceSearch, invoiceFilter]);
 
   const generatedInvoicesCount = useMemo(() => {
     return payments.filter((p) => Boolean(p.invoiceNumber)).length;
@@ -713,9 +727,9 @@ export default function RTOManagerPortalPage() {
                                 {(s.name || s.firstName || 'S')[0]?.toUpperCase()}
                               </div>
                               <div className="flex flex-col">
-                                <span className="font-bold text-slate-900 text-xs">
+                                <Link to={'/students/' + (s.id || s._id) + '/view'} className="font-bold text-slate-900 text-xs hover:text-blue-700 hover:underline">
                                   {s.name || `${s.firstName || ''} ${s.lastName || ''}`.trim() || 'Student'}
-                                </span>
+                                </Link>
                                 <span className="text-[11px] text-slate-400">{s.studentId || s.id}</span>
                               </div>
                             </div>
@@ -725,7 +739,7 @@ export default function RTOManagerPortalPage() {
                           </td>
                           <td className="py-3 px-4">
                             <span className="px-2.5 py-1 rounded-md text-[11px] font-bold border inline-block bg-teal-50 text-teal-700 border-teal-200">
-                              {s.placementStatus || s.status || 'Awaiting'}
+                              {s.placementStatus}
                             </span>
                           </td>
                           <td className="py-3 px-4 text-slate-600">
@@ -754,7 +768,7 @@ export default function RTOManagerPortalPage() {
           {/* ========================================================
               VIEW 2: ENROLLED STUDENTS DIRECTORY
           ========================================================= */}
-          {currentView === 'students' && (
+          {showingStudents && (
             <div className="space-y-4">
               {/* Search & Filters */}
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row items-center justify-between gap-3">
@@ -829,6 +843,13 @@ export default function RTOManagerPortalPage() {
                             Loading student records...
                           </td>
                         </tr>
+                      ) : studentError ? (
+                        <tr>
+                          <td colSpan={7} className="py-12 text-center text-slate-500">
+                            Could not load students.{' '}
+                            <button className="font-semibold text-blue-700" onClick={() => { setLoading(true); setRetry(n => n + 1); }}>Retry</button>
+                          </td>
+                        </tr>
                       ) : filteredStudents.length === 0 ? (
                         <tr>
                           <td colSpan={7} className="py-12 text-center text-slate-400 font-semibold">
@@ -850,9 +871,9 @@ export default function RTOManagerPortalPage() {
                                     {(s.name || s.firstName || 'S')[0]?.toUpperCase()}
                                   </div>
                                   <div className="flex flex-col">
-                                    <span className="font-bold text-slate-900 text-xs">
+                                    <Link to={'/students/' + (s.id || s._id) + '/view'} className="font-bold text-slate-900 text-xs hover:text-blue-700 hover:underline">
                                       {s.name || `${s.firstName || ''} ${s.lastName || ''}`.trim() || 'Student'}
-                                    </span>
+                                    </Link>
                                     <span className="text-[11px] text-slate-400">{s.studentId || s.id}</span>
                                   </div>
                                 </div>
@@ -862,7 +883,7 @@ export default function RTOManagerPortalPage() {
                               </td>
                               <td className="py-3.5 px-4">
                                 <span className="px-2.5 py-1 rounded-md text-[11px] font-bold border inline-block bg-teal-50 text-teal-700 border-teal-200">
-                                  {s.placementStatus || s.status || 'Awaiting'}
+                                  {s.placementStatus}
                                 </span>
                               </td>
                               <td className="py-3.5 px-4 text-slate-600">
@@ -1099,7 +1120,7 @@ export default function RTOManagerPortalPage() {
                       {students
                         .filter((s) =>
                           ['Placement Started', 'Joined', 'Active', 'Placement Completed', 'Completed'].includes(
-                            s.placementStatus || s.status
+                            s.placementStatus
                           )
                         )
                         .map((s) => {
@@ -1115,7 +1136,7 @@ export default function RTOManagerPortalPage() {
 
                           const realLoggedHours = studentShifts.reduce((sum, att) => sum + (Number(att.totalHours) || 0), 0);
                           const reqHours = parseInt(s.placementHours, 10) || 120;
-                          const isComplete = ['Placement Completed', 'Completed'].includes(s.placementStatus || s.status);
+                          const isComplete = ['Placement Completed', 'Completed'].includes(s.placementStatus);
                           const loggedHours = studentShifts.length > 0 ? realLoggedHours : isComplete ? reqHours : 0;
                           const pct = reqHours > 0 ? Math.min(100, Math.round((loggedHours / reqHours) * 100)) : 0;
 
@@ -1158,7 +1179,7 @@ export default function RTOManagerPortalPage() {
                                       : 'bg-teal-50 text-teal-700 border-teal-200'
                                   }`}
                                 >
-                                  {s.placementStatus || s.status}
+                                  {s.placementStatus}
                                 </span>
                               </td>
                             </tr>
@@ -1166,7 +1187,7 @@ export default function RTOManagerPortalPage() {
                         })}
                       {students.filter((s) =>
                         ['Placement Started', 'Joined', 'Active', 'Placement Completed', 'Completed'].includes(
-                          s.placementStatus || s.status
+                          s.placementStatus
                         )
                       ).length === 0 && (
                         <tr>
@@ -1332,8 +1353,8 @@ export default function RTOManagerPortalPage() {
                   <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
                   <input
                     type="text"
-                    value={search}
-                    onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+                    value={invoiceSearch}
+                    onChange={(e) => setInvoiceSearch(e.target.value)}
                     placeholder="Search by invoice #, student name..."
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-10 pr-3.5 py-2 text-xs text-slate-800 outline-none focus:border-blue-500"
                   />
@@ -1567,7 +1588,7 @@ export default function RTOManagerPortalPage() {
                 <div>
                   <span className="text-[10px] font-bold text-blue-600 uppercase tracking-wider">Placement Stage</span>
                   <p className="font-extrabold text-blue-900 text-sm mt-0.5">
-                    {selectedStudent.placementStatus || selectedStudent.status || 'Awaiting'}
+                    {selectedStudent.placementStatus}
                   </p>
                 </div>
                 <div className="text-right">
@@ -1651,7 +1672,9 @@ export default function RTOManagerPortalPage() {
             </div>
 
             {/* Modal Footer */}
-            <div className="p-4 border-t border-slate-100 flex justify-end bg-slate-50 rounded-b-2xl">
+            <div className="p-4 border-t border-slate-100 flex items-center justify-end gap-4 bg-slate-50 rounded-b-2xl">
+              <Link className="text-xs font-semibold text-blue-700" to={'/students/' + (selectedStudent.id || selectedStudent._id) + '/view'}>View Profile</Link>
+              <Link className="text-xs font-semibold text-blue-700" to={'/students/' + (selectedStudent.id || selectedStudent._id) + '/edit'}>Edit Student</Link>
               <button
                 onClick={() => setSelectedStudent(null)}
                 className="px-4 py-1.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition cursor-pointer"

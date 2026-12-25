@@ -2,6 +2,8 @@ import { updateInternshipController } from '../modules/workflow/workflow.control
 import assert from 'node:assert/strict';
 import mongoose from 'mongoose';
 import { StudentService } from '../modules/student/student.service.js';
+import { validateBody } from '../core/middlewares/validate.middleware.js';
+import { studentSchema } from '../modules/student/student.dto.js';
 import Student from '../modules/student/student.model.js';
 import Workflow from '../modules/workflow/workflow.model.js';
 import Rto from '../modules/rto/rto.model.js';
@@ -148,6 +150,29 @@ try {
   const registered = await StudentService.getStudentById(String(created._id), actor);
   assert.equal(String(registered.rtoId), String(rto._id));
   assert.equal(registered.placementStatus, 'Awaiting');
+  // Exercise the exact ID exposed in the RTO list and the partial PUT validator.
+  const manager = { ...actor, role: 'RTO' };
+  const outsider = { ...actor, rtoId: other._id };
+  const roster = await StudentService.getAllStudents(manager);
+  const entry = roster.find(s => s.studentId === created.studentId);
+  assert.equal(entry.id, String(created._id));
+  assert.equal(entry.placementStatus, registered.canonicalStatus);
+  const req = { body: { phoneNumber: '0412345999', suburb: 'New suburb' } };
+  let valid = false;
+  validateBody(studentSchema.partial())(req, { status: () => assert.fail('Invalid profile patch') }, () => { valid = true; });
+  assert.ok(valid);
+  assert.deepEqual(Object.keys(req.body).sort(), ['phoneNumber', 'suburb']);
+  await StudentService.updateStudent(entry.id, req.body, manager);
+  const reopened = await StudentService.getStudentById(entry.id, actor);
+  assert.equal(reopened.phoneNumber, '0412345999');
+  assert.equal(reopened.emailAddress, registered.emailAddress);
+  assert.equal(reopened.placementStatus, registered.placementStatus);
+  const updatedRow = (await StudentService.getAllStudents(actor)).find(s => s.id === entry.id);
+  assert.equal(updatedRow.suburb, reopened.suburb);
+  assert.equal(updatedRow.canonicalStatus, reopened.placementStatus);
+  assert.ok(!(await StudentService.getAllStudents(outsider)).some(s => s.id === entry.id));
+  await assert.rejects(StudentService.getStudentById(entry.id, outsider), /not found/i);
+  await assert.rejects(StudentService.updateStudent(entry.id, req.body, outsider), /not found/i);
   console.log('Isolated placement, tenant, profile, dashboard, search, payment and integrity checks passed.');
 } finally {
   await mongoose.disconnect();
