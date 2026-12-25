@@ -1,3 +1,5 @@
+import { getStudentQueryScope, isRtoUser } from '../../core/utils/rbacScope.js';
+import { loadStatusMap } from '../student/currentPlacement.service.js';
 import StudentModel from '../student/student.model.js';
 import WorkflowModel from '../workflow/workflow.model.js';
 import PaymentModel from '../payment/payment.model.js';
@@ -47,7 +49,6 @@ export const globalSearchController = async (req, res, next) => {
       { courses: textRegex },
       { assignedRto: textRegex },
       { institute: textRegex },
-      { placementStatus: textRegex },
       { suburb: textRegex },
       { city: textRegex },
       { state: textRegex },
@@ -65,30 +66,34 @@ export const globalSearchController = async (req, res, next) => {
       );
     });
 
+    const statuses = await loadStatusMap();
+    const ids = [...statuses].filter(([key, value]) => /^[a-f0-9]{24}$/i.test(key) && textRegex.test(value)).map(([key]) => key);
+    if (ids.length) studentOrConditions.push({ _id: { $in: ids } });
+    const rto = isRtoUser(req.user);
+    const scope = rto ? await getStudentQueryScope(req.user) : {};
     const [matchedStudents, workflows, initialPayments, rtos, industries] = await Promise.all([
-      StudentModel.find({ $or: studentOrConditions })
+      StudentModel.find({ $and: [scope, { $or: studentOrConditions }] })
         .select('_id studentId name firstName lastName emailAddress email phoneNumber address suburb state postCode assignedRto courseQualification courses placementStatus status')
         .limit(20)
         .lean(),
 
-      WorkflowModel.find().lean(),
+      rto ? [] : WorkflowModel.find().lean(),
 
-      PaymentModel.find({
+      rto ? [] : PaymentModel.find({
         $or: [
           { studentName: textRegex },
           { studentId: textRegex },
           { rto: textRegex },
           { course: textRegex },
           { invoiceNumber: textRegex },
-          { placementStatus: textRegex },
-          { paymentStatus: textRegex },
+              { paymentStatus: textRegex },
         ],
       })
         .select('_id student studentId studentName rto course paymentAmount totalAmount placementStatus paymentStatus invoiceNumber')
         .limit(10)
         .lean(),
 
-      RtoModel.find({
+      rto ? [] : RtoModel.find({
         $or: [
           { name: textRegex },
           { code: textRegex },
@@ -100,7 +105,7 @@ export const globalSearchController = async (req, res, next) => {
         .limit(6)
         .lean(),
 
-      IndustryModel.find({
+      rto ? [] : IndustryModel.find({
         $or: [
           { name: textRegex },
           { companyName: textRegex },
@@ -200,7 +205,7 @@ export const globalSearchController = async (req, res, next) => {
             studentId: i.studentId,
             company: i.company,
             title: i.title,
-            status: i.status,
+            status: statuses.get(String(i.studentId)) || i.status,
             start: i.start,
             end: i.end,
           });
@@ -210,7 +215,7 @@ export const globalSearchController = async (req, res, next) => {
 
     // Also bring in correlated payments if student matched
     let allPayments = [...initialPayments];
-    if (matchedStudentBizIds.size > 0 || matchedStudentDbIds.size > 0) {
+    if (!rto && (matchedStudentBizIds.size > 0 || matchedStudentDbIds.size > 0)) {
       const correlatedPayments = await PaymentModel.find({
         $or: [
           { studentId: { $in: Array.from(matchedStudentBizIds) } },
@@ -230,6 +235,9 @@ export const globalSearchController = async (req, res, next) => {
       });
     }
 
+    for (const payment of allPayments) {
+      payment.placementStatus = statuses.get(String(payment.student || payment.studentId)) || payment.placementStatus;
+    }
     const mappedStudents = matchedStudents.map((s) => ({
       id: s._id,
       studentId: s.studentId,
@@ -239,7 +247,7 @@ export const globalSearchController = async (req, res, next) => {
       location: [s.suburb, s.state, s.postCode].filter(Boolean).join(', '),
       rto: s.assignedRto || s.institute || '',
       course: s.courseQualification || s.courses || '',
-      placementStatus: s.placementStatus || 'Awaiting',
+      placementStatus: statuses.get(String(s._id)) || 'Awaiting',
       status: s.status || 'Active',
     }));
 
@@ -250,7 +258,7 @@ export const globalSearchController = async (req, res, next) => {
         requests: allRequests.slice(0, 8),
         appointments: allAppointments.slice(0, 8),
         placements: allInternships.slice(0, 8),
-        payments: allPayments.slice(0, 8),
+        payments: rto ? [] : allPayments.slice(0, 8),
         rtos: rtos.slice(0, 6),
         industries: industries.slice(0, 6),
       },

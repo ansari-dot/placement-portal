@@ -127,18 +127,7 @@ const renderCell = (student, colKey, { hasPlacementRequest, workflowPriority, is
     }
 
     case 'placementStatus': {
-      const isSnoozedOrInactive =
-        isSnoozed ||
-        workflowPriority === 'Inactive' ||
-        workflowPriority === 'Snooze' ||
-        student.snoozed ||
-        student.internshipPriority === 'Inactive' ||
-        student.internshipPriority === 'Snooze' ||
-        student.status === 'Inactive';
-      if (isSnoozedOrInactive) {
-        return <PlacementStatusBadge status="N/A" />;
-      }
-      return <PlacementStatusBadge status={student.placementStatus} />;
+      return <PlacementStatusBadge status={student.canonicalStatus || student.placementStatus} />;
     }
 
     case 'placementRequest':

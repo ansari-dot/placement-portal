@@ -488,6 +488,7 @@ export default function WorkflowStep5Payments({ initialSearch = '', inactiveSnoo
 
   // Helper to determine placement status display in payment section
   const getDisplayPlacementStatus = useCallback((p) => {
+    if (p.canonicalStatus) return p.canonicalStatus;
     if (p.placementStatus === 'Snooze' || p.placementStatus === 'Inactive') {
       return p.placementStatus;
     }

@@ -297,6 +297,26 @@ export default function StudentViewEditPage() {
   const handleSave = async () => {
     setSaving(true);
     try {
+      if (isRtoManager) {
+        const editable = [
+          'firstName', 'middleName', 'lastName', 'preferredName', 'dateOfBirth', 'gender', 'nationality',
+          'language', 'phoneCode', 'phoneNumber', 'altPhoneCode', 'alternatePhone', 'waPhoneCode',
+          'whatsappNumber', 'address', 'suburb', 'state', 'postCode', 'country',
+        ];
+        const changes = {};
+        for (const key of editable) {
+          const original = student[key];
+          if (formData[key] !== undefined && formData[key] !== (original ?? '')) {
+            changes[key] = key === 'dateOfBirth' && !formData[key] ? null : formData[key];
+          }
+        }
+        if (Object.keys(changes).length) {
+          await updateStudent(student.id || student._id || id, changes);
+          toast.success('Student updated successfully!');
+        }
+        navigate('/my-students?view=students');
+        return;
+      }
       const payload = { ...formData };
       Object.keys(payload).forEach(key => { if (payload[key] === '') payload[key] = undefined; });
       const dbId = student?.id || student?._id || id;
@@ -337,15 +357,7 @@ export default function StudentViewEditPage() {
         payload.additionalDocuments = processedAdditional;
       }
       // If RTO Student but no RTO assigned, mark as Awaiting RTO Assignment
-      if (isRtoManager) {
-        payload.studentType = 'RTO Student';
-        payload.assignedRto = authUser?.rtoName || formData.assignedRto;
-        payload.institute = authUser?.rtoName || formData.institute;
-        if (authUser?.rtoId) payload.rtoId = authUser.rtoId;
-        delete payload.assignedCoordinator;
-        delete payload.assignedCoordinatorName;
-        delete payload.contactedIndustries;
-      } else if (payload.studentType === 'RTO Student' && !payload.assignedRto) {
+      if (payload.studentType === 'RTO Student' && !payload.assignedRto) {
         payload.studentType = 'Awaiting RTO Assignment';
       } else if (payload.assignedRto && (!payload.studentType || payload.studentType === 'Awaiting RTO Assignment')) {
         payload.studentType = 'RTO Student';
@@ -408,7 +420,7 @@ export default function StudentViewEditPage() {
               </div>
               <h3 className="text-sm font-bold text-slate-900 mb-2">Unable to Load Student</h3>
               <p className="text-xs text-slate-500 mb-6 max-w-md">{loadError}</p>
-              <Link to="/my-students" className="px-5 py-2.5 rounded-lg bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700 transition">
+              <Link to={isRtoManager ? '/my-students?view=students' : '/my-students'} className="px-5 py-2.5 rounded-lg bg-blue-600 text-xs font-semibold text-white hover:bg-blue-700 transition">
                 Back to My Students
               </Link>
             </div>
@@ -418,12 +430,13 @@ export default function StudentViewEditPage() {
     );
   }
 
+  const visibleTab = isRtoManager && isEdit ? 'personal' : activeTab;
   const tabs = [
     { key: 'personal',   label: 'Personal Information', icon: User },
     { key: 'education',  label: 'Education',            icon: GraduationCap },
     { key: 'additional', label: 'Additional',           icon: Info },
     ...(!isRtoManager ? [{ key: 'contacts',   label: 'Industry Contacts',    icon: Building2 }] : []),
-  ];
+  ].filter(tab => !isRtoManager || !isEdit || tab.key === 'personal');
 
   return (
     <div className="flex h-screen overflow-hidden bg-slate-50 font-sans text-slate-800">
@@ -435,7 +448,7 @@ export default function StudentViewEditPage() {
 
           {/* Top bar */}
           <div className="flex items-center justify-between mb-4">
-            <Link to="/my-students" className="flex items-center space-x-1.5 text-xs font-semibold text-slate-500 hover:text-blue-600 transition">
+            <Link to={isRtoManager ? '/my-students?view=students' : '/my-students'} className="flex items-center space-x-1.5 text-xs font-semibold text-slate-500 hover:text-blue-600 transition">
               <ArrowLeft size={14} /><span>Back to My Students</span>
             </Link>
             {!isEdit && (
@@ -459,6 +472,9 @@ export default function StudentViewEditPage() {
                     : student?.status === 'Pending' ? 'bg-amber-50 text-amber-600'
                     : 'bg-rose-50 text-rose-600'}`}>
                     {student?.status || 'Active'}
+                  </span>
+                  <span className="text-xs font-semibold text-blue-700">
+                    {student?.canonicalStatus || student?.placementStatus || 'Awaiting'}
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 mt-0.5">{student?.studentId || 'No student ID'}</p>
@@ -519,7 +535,7 @@ export default function StudentViewEditPage() {
           <div className="flex items-center space-x-1 mb-4 bg-white rounded-xl border border-slate-200 shadow-sm p-1.5 w-fit">
             {tabs.map(tab => {
               const Icon = tab.icon;
-              const isActive = activeTab === tab.key;
+              const isActive = visibleTab === tab.key;
               return (
                 <button key={tab.key} onClick={() => setActiveTab(tab.key)}
                   className={`px-4 py-2 rounded-lg text-[11px] font-semibold flex items-center space-x-1.5 transition ${
@@ -534,7 +550,7 @@ export default function StudentViewEditPage() {
           <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
 
             {/* ── PERSONAL INFORMATION (matches Step 1) ── */}
-            {activeTab === 'personal' && (
+            {visibleTab === 'personal' && (
               <div className="space-y-6">
                 <h3 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
                   <User size={16} className="text-blue-600" /><span>Personal Information</span>
@@ -606,7 +622,7 @@ export default function StudentViewEditPage() {
                 <div className="grid grid-cols-4 gap-5">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-500 mb-1">Email Address <span className="text-rose-500">*</span></label>
-                    <input type="text" inputMode="email" value={formData.emailAddress || ''} onChange={e => updateField('emailAddress', e.target.value.replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFF0D]/g, '-').replace(/[\u200B\u200C\u200D\uFEFF\u00A0]/g, ''))} disabled={!isEdit} className={fieldClass(isEdit)} placeholder="Enter email address" />
+                    <input type="text" inputMode="email" value={formData.emailAddress || ''} onChange={e => updateField('emailAddress', e.target.value.replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFF0D]/g, '-').replace(/[\u200B\u200C\u200D\uFEFF\u00A0]/g, ''))} disabled={!isEdit || isRtoManager} className={fieldClass(isEdit && !isRtoManager)} placeholder="Enter email address" />
                   </div>
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-500 mb-1">Phone Number <span className="text-rose-500">*</span></label>
@@ -705,7 +721,7 @@ export default function StudentViewEditPage() {
             )}
 
             {/* ── EDUCATION (matches Step 2) ── */}
-            {activeTab === 'education' && (
+            {visibleTab === 'education' && (
               <div className="space-y-6">
                 <h3 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
                   <GraduationCap size={16} className="text-blue-600" /><span>Education Details</span>
@@ -1051,7 +1067,7 @@ export default function StudentViewEditPage() {
             )}
 
             {/* ── ADDITIONAL INFORMATION (matches Step 3 / RtoSourceForm) ── */}
-            {activeTab === 'additional' && (
+            {visibleTab === 'additional' && (
               <div className="space-y-6">
                 <h3 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
                   <Info size={16} className="text-blue-600" /><span>Additional Information</span>
@@ -1223,7 +1239,7 @@ export default function StudentViewEditPage() {
             )}
 
             {/* ── INDUSTRY CONTACTS (read-only) ── */}
-            {activeTab === 'contacts' && (
+            {visibleTab === 'contacts' && (
               <div className="space-y-6">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold text-slate-900 flex items-center space-x-2">
@@ -1284,7 +1300,7 @@ export default function StudentViewEditPage() {
           {/* Save / Cancel */}
           {isEdit && (
             <div className="mt-6 flex items-center justify-end space-x-3">
-              <Link to="/my-students"
+              <Link to={isRtoManager ? '/my-students?view=students' : '/my-students'}
                 className="px-5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
                 Cancel
               </Link>

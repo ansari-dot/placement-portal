@@ -972,7 +972,7 @@ export default function WorkflowStep3Appointments({
       stuMatch?.availabilityFrom,
       stuMatch?.availabilityTo
     ) : '';
-    setExpectedCompletionDate(calcEnd || (defaultStart ? selectedAppointment.expectedCompletionDate || '' : ''));
+    setExpectedCompletionDate(selectedAppointment.expectedCompletionDate || calcEnd || '');
     setOutcomeNotes(selectedAppointment.notes || '');
     setShowOutcomeModal(true);
   };
@@ -2882,7 +2882,7 @@ export default function WorkflowStep3Appointments({
                                 stuMatch.availabilityFrom,
                                 stuMatch.availabilityTo
                               );
-                              if (calcEnd) setExpectedCompletionDate(calcEnd);
+                              if (calcEnd && !expectedCompletionDate) setExpectedCompletionDate(calcEnd);
                             }
                           }
                         }}

@@ -6,7 +6,7 @@ import WorkflowModel from '../workflow/workflow.model.js';
 import NotificationModel from '../notification/notification.model.js';
 import { purgeStudentFromWorkflows } from '../workflow/workflow.service.js';
 import { sanitizeStudentDataForRole } from '../../core/utils/rbacSanitizer.js';
-import { getStudentQueryScope } from '../../core/utils/rbacScope.js';
+import { getStudentQueryScope, isRtoUser, resolveRto } from '../../core/utils/rbacScope.js';
 import {
   BadRequestError,
   NotFoundError,
@@ -16,10 +16,17 @@ import {
   STUDENT_LIFECYCLE_STATUSES,
   calculateLifecycleStatus,
   updateStudentLifecycleStatus,
-  getStatusConfig,
 } from './studentStatus.service.js';
-import { CANONICAL_STATUSES } from './canonicalStatus.constants.js';
-import { resolveCanonicalStudentStatus } from './canonicalStatus.service.js';
+import { currentPlacement, indexStudentWorkflows, placementLabel } from './canonicalStatus.service.js';
+import { projectStudents, updatePlacementDates, validatePlacementDates } from './currentPlacement.service.js';
+
+const rtoEditable = new Set([
+  'firstName', 'middleName', 'lastName', 'preferredName', 'dateOfBirth', 'gender', 'nationality',
+  'language', 'phoneCode', 'phoneNumber', 'altPhoneCode', 'alternatePhone', 'waPhoneCode',
+  'whatsappNumber', 'address', 'suburb', 'state', 'postCode', 'country',
+]);
+
+const studentKey = id => mongoose.isObjectIdOrHexString(id) ? { _id: id } : { studentId: id };
 
 const STUDENT_ID_PREFIX = 'STU';
 
@@ -52,31 +59,13 @@ export class StudentService {
     const isRto = role === 'RTO Manager' || role === 'RTO';
 
     if (isRto) {
-      let userRtoName = actingUser.rtoName;
-      let userRtoId = actingUser.rtoId;
-      const userEmail = actingUser.email?.toLowerCase()?.trim();
-
-      if (!userRtoName && userEmail) {
-        const matchedRto = await RtoModel.findOne({ contactEmail: userEmail });
-        if (matchedRto) {
-          userRtoName = matchedRto.name;
-          userRtoId = matchedRto._id;
-        }
-      }
-      if (!userRtoName && actingUser.requestedOrgName) {
-        const matchedRto = await RtoModel.findOne({
-          name: { $regex: `^${actingUser.requestedOrgName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
-        });
-        if (matchedRto) {
-          userRtoName = matchedRto.name;
-          userRtoId = matchedRto._id;
-        } else {
-          userRtoName = actingUser.requestedOrgName;
-        }
-      }
-
-      if (!userRtoName) {
-        throw new ForbiddenError('RTO Manager account is not associated with an approved RTO organisation.');
+      const organisation = await resolveRto(actingUser);
+      if (!organisation) throw new ForbiddenError('No verified RTO association.');
+      const { name: userRtoName, _id: userRtoId } = organisation;
+      for (const key of ['status', 'placementStatus', 'lifecycleStatus', 'statusHistory', 'independentFee',
+        'snoozed', 'snoozeUntil', 'snoozedAt', 'snoozeReason', 'internshipPriority', 'isOnline',
+        'lastActive', 'lastSeen', 'commencementDate', 'completionDate', 'expectedCompletionDate']) {
+        delete studentData[key];
       }
 
       // Automatically bind student to authenticated RTO — never trust client payload for tenant binding!
@@ -249,131 +238,7 @@ export class StudentService {
     const filter = await this.buildRbacFilter(user, coordinatorIdQuery);
     const rawStudents = await StudentModel.find(filter).sort({ createdAt: -1 });
 
-    // Fetch workflow data once for all students
-    let workflows = [];
-    try {
-      workflows = await WorkflowModel.find({}, { requests: 1, appointments: 1, internships: 1 }).lean();
-    } catch (wfErr) {
-      console.error('[StudentService] Failed to fetch workflow data for status calculation:', wfErr.message);
-    }
-    const allRequests = workflows.flatMap(wf => wf.requests || []);
-    const allAppointments = workflows.flatMap(wf => wf.appointments || []);
-    const allInternships = workflows.flatMap(wf => wf.internships || []);
-
-    // Derive live dynamic statuses from workflows so student status is never stale
-    try {
-      const nameCounts = new Map();
-      rawStudents.forEach((stu) => {
-        const sName = (stu.name || `${stu.firstName || ''} ${stu.lastName || ''}`.trim()).toLowerCase();
-        if (sName) nameCounts.set(sName, (nameCounts.get(sName) || 0) + 1);
-      });
-
-      const canonicalContext = {
-        requests: allRequests,
-        appointments: allAppointments,
-        internships: allInternships,
-        nameCounts,
-      };
-
-      const allAppts = workflows.flatMap((wf) => wf.appointments || []);
-      const allInts = workflows.flatMap((wf) => wf.internships || []);
-
-      const apptsByStudent = new Map();
-      allAppts.forEach((a) => {
-        const keys = [a.studentId, String(a._id || ''), a.student?.trim().toLowerCase()].filter(Boolean);
-        keys.forEach((k) => {
-          if (!apptsByStudent.has(k)) apptsByStudent.set(k, []);
-          apptsByStudent.get(k).push(a);
-        });
-      });
-
-      const intsByStudent = new Map();
-      allInts.forEach((i) => {
-        const keys = [i.studentId, String(i._id || ''), i.student?.trim().toLowerCase()].filter(Boolean);
-        keys.forEach((k) => {
-          if (!intsByStudent.has(k)) intsByStudent.set(k, []);
-          intsByStudent.get(k).push(i);
-        });
-      });
-
-      const requestsByStudent = new Map();
-      allRequests.forEach((r) => {
-        const keys = [r.studentId, String(r._id || ''), r.student?.trim().toLowerCase()].filter(Boolean);
-        keys.forEach((k) => {
-          if (!requestsByStudent.has(k)) requestsByStudent.set(k, []);
-          requestsByStudent.get(k).push(r);
-        });
-      });
-
-      const now = new Date();
-      rawStudents.forEach((s) => {
-        // Resolve authoritative canonical lifecycle status as single source of truth
-        try {
-          const canonicalRes = resolveCanonicalStudentStatus(s, canonicalContext, now);
-          s.canonicalStatus = canonicalRes.canonicalStatus;
-          s.canonicalPlacementStatus = canonicalRes.canonicalStatus;
-          s.canonicalReason = canonicalRes.reason;
-          s.placementStatus = canonicalRes.canonicalStatus;
-        } catch (cErr) {
-          s.canonicalStatus = s.placementStatus || CANONICAL_STATUSES.AWAITING;
-          s.canonicalPlacementStatus = s.canonicalStatus;
-        }
-
-        const sFullName = `${s.firstName || ''} ${s.lastName || ''}`.trim().toLowerCase();
-        const sName = (s.name || sFullName).trim().toLowerCase();
-        const keys = [s.studentId, String(s._id || ''), sName, sFullName].filter(Boolean);
-
-        const studentAppts = keys.flatMap((k) => apptsByStudent.get(k) || []);
-        const studentInts = keys.flatMap((k) => intsByStudent.get(k) || []);
-
-        const latestAppt = studentAppts.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0))[0];
-        if (latestAppt) {
-          if (!s.appointmentDate && latestAppt.date) s.appointmentDate = latestAppt.date;
-          if (!s.appointmentTime && latestAppt.time) s.appointmentTime = latestAppt.time;
-          if (!s.commencementDate && latestAppt.commencementDate) s.commencementDate = latestAppt.commencementDate;
-        }
-
-        const latestInt = studentInts.sort((a, b) => new Date(b.start || b.startDate || 0) - new Date(a.start || a.startDate || 0))[0];
-        if (latestInt) {
-          if (!s.commencementDate && (latestInt.start || latestInt.startDate)) {
-            s.commencementDate = latestInt.start || latestInt.startDate;
-          }
-        }
-
-        // Merge contactedIndustries from matching workflow requests
-        const studentRequests = keys.flatMap((k) => requestsByStudent.get(k) || []);
-        const rawStudentContacts = Array.isArray(s.contactedIndustries) ? [...s.contactedIndustries] : [];
-        const seenStudentOrgs = new Set(
-          rawStudentContacts.map((c) => (c.organizationName || c.name || '').trim().toLowerCase()).filter(Boolean)
-        );
-        studentRequests.forEach((r) => {
-          (r.contactedIndustries || []).forEach((c) => {
-            const org = (c.organizationName || c.name || '').trim().toLowerCase();
-            if (org && !seenStudentOrgs.has(org)) {
-              seenStudentOrgs.add(org);
-              rawStudentContacts.push(c);
-            } else if (!org && c) {
-              rawStudentContacts.push(c);
-            }
-          });
-        });
-        s.contactedIndustries = rawStudentContacts;
-
-        // Calculate lifecycle status from workflow data
-        try {
-          s.lifecycleStatus = calculateLifecycleStatus(s, {
-            requests: allRequests,
-            appointments: allAppointments,
-            internships: allInternships,
-          });
-        } catch (lifecycleErr) {
-          console.error('[StudentService] Failed to calculate lifecycle status for student:', s.studentId, lifecycleErr.message);
-        }
-      });
-    } catch (_) {
-      // Non-blocking fallback
-    }
-
+    await projectStudents(rawStudents);
     return rawStudents.map((s) => sanitizeStudentDataForRole(s, user?.role));
   }
 
@@ -382,81 +247,9 @@ export class StudentService {
   }
 
   static async getStudentById(id, user) {
-    let student = null;
-    if (mongoose.Types.ObjectId.isValid(id)) {
-      student = await StudentModel.findById(id);
-    }
-    if (!student) {
-      student = await StudentModel.findOne({ studentId: id });
-    }
-
-    if (!student) {
-      throw new NotFoundError('Student not found');
-    }
-
-    // Merge contacted industries from Workflow requests
-    try {
-      const studentKeys = [
-        student._id ? String(student._id) : '',
-        student.studentId,
-        student.name,
-        `${student.firstName || ''} ${student.lastName || ''}`.trim()
-      ].filter(Boolean).map(k => k.toLowerCase());
-
-      const workflows = await WorkflowModel.find({
-        $or: [
-          { 'requests.studentId': { $in: [student._id ? String(student._id) : '', student.studentId].filter(Boolean) } },
-          { 'requests.name': { $regex: new RegExp(`^${(student.name || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
-          { 'requests.student': { $regex: new RegExp(`^${(student.name || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') } },
-        ]
-      }).lean();
-
-      const existingContacts = Array.isArray(student.contactedIndustries) ? [...student.contactedIndustries] : [];
-      const seenOrgNames = new Set(
-        existingContacts.map(c => (c.organizationName || c.name || '').trim().toLowerCase()).filter(Boolean)
-      );
-
-      let hasNewContacts = false;
-      workflows.forEach(wf => {
-        (wf.requests || []).forEach(r => {
-          const rKeys = [r.studentId, r.name, r.student].filter(Boolean).map(k => String(k).trim().toLowerCase());
-          const matches = rKeys.some(k => studentKeys.includes(k));
-          if (matches && Array.isArray(r.contactedIndustries)) {
-            r.contactedIndustries.forEach(c => {
-              const orgName = (c.organizationName || c.name || '').trim().toLowerCase();
-              if (orgName && !seenOrgNames.has(orgName)) {
-                seenOrgNames.add(orgName);
-                existingContacts.push(c);
-                hasNewContacts = true;
-              } else if (!orgName && c) {
-                existingContacts.push(c);
-                hasNewContacts = true;
-              }
-            });
-          }
-        });
-      });
-
-      student.contactedIndustries = existingContacts;
-
-      if (hasNewContacts) {
-        await StudentModel.findByIdAndUpdate(student._id, {
-          $set: { contactedIndustries: existingContacts }
-        });
-      }
-    } catch (wfErr) {
-      console.error('[StudentService] Failed to merge workflow contacts in getStudentById:', wfErr.message);
-    }
-
-    const sObj = student.toObject ? student.toObject() : student;
-    if (
-      sObj.snoozed === true ||
-      sObj.internshipPriority === 'Snooze' ||
-      sObj.internshipPriority === 'Inactive' ||
-      sObj.status === 'Inactive'
-    ) {
-      sObj.placementStatus = 'N/A';
-    }
+    const scope = isRtoUser(user) ? await getStudentQueryScope(user) : {};
+    const student = await StudentModel.findOne({ $and: [studentKey(id), scope] });
+    if (!student) throw new NotFoundError('Student not found');
 
     const role = user?.role;
     const userEmail = user?.email?.toLowerCase()?.trim();
@@ -480,43 +273,6 @@ export class StudentService {
           student.assignedCoordinatorName.trim().toLowerCase() === user.name.trim().toLowerCase();
 
         if (!matchesCoordId && !matchesCoordName) {
-          throw new NotFoundError('Student not found');
-        }
-      } else if (role === 'RTO Manager' || role === 'RTO') {
-        let userRtoName = user.rtoName;
-        let userRtoId = user.rtoId;
-        if (!userRtoName && userEmail) {
-          const matchedRto = await RtoModel.findOne({ contactEmail: userEmail });
-          if (matchedRto) {
-            userRtoName = matchedRto.name;
-            userRtoId = matchedRto._id;
-          }
-        }
-        if (!userRtoName && user.requestedOrgName) {
-          const matchedRto = await RtoModel.findOne({
-            name: { $regex: `^${user.requestedOrgName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
-          });
-          if (matchedRto) {
-            userRtoName = matchedRto.name;
-            userRtoId = matchedRto._id;
-          } else {
-            userRtoName = user.requestedOrgName;
-          }
-        }
-        const matchesRtoName =
-          userRtoName &&
-          student.assignedRto &&
-          student.assignedRto.trim().toLowerCase() === userRtoName.trim().toLowerCase();
-        const matchesInstitute =
-          userRtoName &&
-          student.institute &&
-          student.institute.trim().toLowerCase() === userRtoName.trim().toLowerCase();
-        const matchesRtoId =
-          userRtoId &&
-          student.rtoId &&
-          student.rtoId.toString() === userRtoId.toString();
-
-        if (!matchesRtoName && !matchesInstitute && !matchesRtoId) {
           throw new NotFoundError('Student not found');
         }
       } else if (role === 'Industry' || role === 'Industry/Host') {
@@ -562,13 +318,34 @@ export class StudentService {
       }
     }
 
-    return sanitizeStudentDataForRole(sObj, role);
+    await projectStudents([student]);
+    return sanitizeStudentDataForRole(student, role);
   }
 
   static async updateStudent(id, studentData, actingUser) {
     const role = actingUser?.role;
     const isAdmin = role === 'Administrator' || role === 'Admin';
 
+    if (isRtoUser(actingUser)) {
+      const scope = await getStudentQueryScope(actingUser);
+      const fields = Object.keys(studentData);
+      if (!fields.length || fields.some(k => !rtoEditable.has(k))) {
+        throw new ForbiddenError('Only personal and contact details may be edited.');
+      }
+      // Check tenant ownership in the write itself, including after reassignment.
+      const updated = await StudentModel.findOneAndUpdate(
+        { $and: [studentKey(id), scope] }, { $set: studentData },
+        { returnDocument: 'after', runValidators: true }
+      );
+      if (!updated) throw new NotFoundError('Student not found');
+      await projectStudents([updated]);
+      return sanitizeStudentDataForRole(updated, role);
+    }
+
+    if (studentData.expectedCompletionDate !== undefined) {
+      studentData.completionDate = studentData.expectedCompletionDate;
+      delete studentData.expectedCompletionDate;
+    }
     if (actingUser && !isAdmin) {
       // Validates resource ownership for non-admin actors (Coord, RTO, Industry, Student)
       // Throws 404 NotFound if resource is not owned/assigned, preventing cross-tenant enumeration!
@@ -677,29 +454,6 @@ export class StudentService {
           }
         }
         studentData = sanitizedUpdate;
-      } else if (role === 'RTO Manager' || role === 'RTO') {
-        // RTO Managers cannot reassign student to another RTO or assign coordinators/industries
-        delete studentData.assignedRto;
-        delete studentData.institute;
-        delete studentData.rtoId;
-        delete studentData.studentType;
-        delete studentData.assignedCoordinator;
-        delete studentData.assignedCoordinatorName;
-        delete studentData.assignedCoordinatorAt;
-        delete studentData.assignedCoordinatorEmail;
-        delete studentData.coordinatorHistory;
-        delete studentData.contactedIndustries;
-        delete studentData.placementSite;
-        delete studentData.preferredIndustry;
-      }
-
-      // Chronology validation if dates are being updated
-      if (studentData.commencementDate && studentData.completionDate) {
-        const startT = new Date(studentData.commencementDate).getTime();
-        const endT = new Date(studentData.completionDate).getTime();
-        if (!isNaN(startT) && !isNaN(endT) && endT < startT) {
-          throw new BadRequestError('Completion date cannot be before commencement date.');
-        }
       }
     }
 
@@ -750,18 +504,59 @@ export class StudentService {
       }
     }
 
-    let student = null;
-    if (mongoose.Types.ObjectId.isValid(id)) {
-      student = await StudentModel.findByIdAndUpdate(id, studentData, {
-        returnDocument: 'after',
-        runValidators: true,
-      });
+    const hasDates = studentData.commencementDate !== undefined || studentData.completionDate !== undefined;
+    const key = studentKey(id);
+    delete studentData.statusHistory;
+    const patch = { $set: studentData };
+    let target;
+    let saveDates;
+    if (hasDates || studentData.placementStatus) {
+      target = await StudentModel.findOne(key);
+      if (!target) throw new NotFoundError('Student not found');
+      if (studentData.placementStatus) {
+        studentData.placementStatus = placementLabel(studentData.placementStatus);
+        if (['Placement Completed', 'Industry Rejected', 'Student Withdraw', 'Student Missed Appointment',
+          'Not Suitable Site'].includes(studentData.placementStatus)) {
+          patch.$push = { statusHistory: {
+            fromStatus: target.placementStatus || 'Awaiting', toStatus: studentData.placementStatus,
+            triggeringEvent: 'manual_placement_status', triggeredBy: String(actingUser?._id || role || 'user'),
+          } };
+        }
+      }
+      if (hasDates) {
+        const ids = [String(target._id), target.studentId, target.enrollmentId].filter(Boolean);
+        const records = await WorkflowModel.find({ $or: [
+          { 'appointments.studentId': { $in: ids } }, { 'internships.studentId': { $in: ids } },
+        ] });
+        const current = currentPlacement(indexStudentWorkflows([target], records).get(target));
+        const workflow = (current.appt || current.internship)?.ownerDocument();
+        if (workflow) {
+          saveDates = updatePlacementDates(workflow, current, studentData);
+          delete studentData.commencementDate;
+          delete studentData.completionDate;
+        } else {
+          validatePlacementDates(studentData.commencementDate ?? target.commencementDate,
+            studentData.completionDate ?? target.completionDate);
+        }
+      }
     }
-    if (!student) {
-      student = await StudentModel.findOneAndUpdate({ studentId: id }, studentData, {
-        returnDocument: 'after',
-        runValidators: true,
+    const saveProfile = async session => {
+      if (saveDates) await saveDates(session);
+      if (!Object.keys(studentData).length) return target;
+      const updated = await StudentModel.findOneAndUpdate(target ? { _id: target._id } : key, patch, {
+        session, returnDocument: 'after', runValidators: true,
       });
+      if (!updated) throw new NotFoundError('Student not found');
+      return updated;
+    };
+    // Date-only edits are one atomic workflow update. Mixed profile edits
+    // require a transaction so a profile failure cannot commit only the dates.
+    const student = saveDates && Object.keys(studentData).length
+      ? await mongoose.connection.transaction(saveProfile)
+      : await saveProfile(null);
+    if (hasDates && !Object.keys(studentData).length) {
+      await projectStudents([student]);
+      return sanitizeStudentDataForRole(student, role);
     }
 
     // Refresh payment price if RTO, fee or course changed
@@ -776,6 +571,10 @@ export class StudentService {
       throw new NotFoundError('Student not found');
     }
 
+    if (hasDates && !studentData.placementStatus) {
+      await projectStudents([student]);
+      return sanitizeStudentDataForRole(student, role);
+    }
     // Immediately sync payment record so RTO/fee changes reflect in payments page
     import('../payment/payment.service.js')
       .then(({ syncSingleStudentPayment }) => {
@@ -785,15 +584,10 @@ export class StudentService {
       })
       .catch(() => {});
 
-    // Sync placement dates / status into workflow internships, appointments, requests, and payments if present
-    if (student && (studentData.commencementDate || studentData.completionDate || studentData.placementStatus || studentData.status || studentData.snoozed !== undefined || studentData.internshipPriority !== undefined)) {
+    // Keep request priority behaviour without rewriting historical placement outcomes.
+    if (studentData.placementStatus || studentData.status || studentData.snoozed !== undefined || studentData.internshipPriority !== undefined) {
       try {
-        const studentBizId = String(student.studentId || '').trim();
-        const studentDbId = String(student._id || student.id || '').trim();
-        const studentName = `${student.firstName || ''} ${student.lastName || ''}`.trim();
-        const isCompleted = ['Placement Completed', 'Completed'].includes(studentData.placementStatus);
-        const isInactive = ['Inactive', 'Suspended', 'Graduated'].includes(studentData.status) || studentData.internshipPriority === 'Inactive';
-
+        const ids = [student.studentId, String(student._id)].filter(Boolean);
         // Update lifecycle status based on workflow data
         try {
           const workflows = await WorkflowModel.find({}, { requests: 1, appointments: 1, internships: 1 }).lean();
@@ -818,84 +612,12 @@ export class StudentService {
           console.error('[StudentService] Failed to update lifecycle status:', lifecycleErr.message);
         }
 
-        const stuMatchConditions = [
-          ...(studentBizId ? [{ studentId: studentBizId }, { studentId: new RegExp(`^${studentBizId}$`, 'i') }] : []),
-          ...(studentDbId && mongoose.Types.ObjectId.isValid(studentDbId) ? [{ _id: studentDbId }] : []),
-          ...(studentName ? [{ student: studentName }, { student: new RegExp(`^${studentName}$`, 'i') }, { name: studentName }] : []),
-        ];
-
-        // 1. Update WorkflowModel embedded internships, appointments & requests
-        const workflows = await WorkflowModel.find({
-          $or: [
-            ...(studentBizId ? [{ 'internships.studentId': studentBizId }, { 'appointments.studentId': studentBizId }, { 'requests.studentId': studentBizId }] : []),
-            ...(studentDbId ? [{ 'internships.studentId': studentDbId }, { 'appointments.studentId': studentDbId }, { 'requests.studentId': studentDbId }] : []),
-            ...(studentName ? [{ 'internships.student': new RegExp(`^${studentName}$`, 'i') }, { 'appointments.student': new RegExp(`^${studentName}$`, 'i') }, { 'requests.student': new RegExp(`^${studentName}$`, 'i') }] : []),
-          ],
-        });
-
+        const workflows = await WorkflowModel.find({ 'requests.studentId': { $in: ids } });
         for (const wf of workflows) {
           let wfModified = false;
-          (wf.internships || []).forEach((i) => {
-            const matches =
-              (studentBizId && String(i.studentId || '').trim().toLowerCase() === studentBizId.toLowerCase()) ||
-              (studentDbId && String(i.studentId || '').trim().toLowerCase() === studentDbId.toLowerCase()) ||
-              (studentName && String(i.student || '').trim().toLowerCase() === studentName.toLowerCase());
-            if (matches) {
-              if (studentData.commencementDate) i.start = studentData.commencementDate;
-              if (studentData.completionDate) i.end = studentData.completionDate;
-              if (studentData.placementStatus) {
-                i.status = isCompleted ? 'Completed' : studentData.placementStatus;
-                if (isCompleted) i.progress = 100;
-              }
-              // If student account status is Inactive/Suspended/Graduated, mark workflow items as inactive
-              if (isInactive && !['Completed', 'Placement Completed'].includes(i.status)) {
-                i.status = 'Inactive';
-                i.progress = 0;
-              }
-              wfModified = true;
-            }
-          });
-
-          (wf.appointments || []).forEach((a) => {
-            const matches =
-              (studentBizId && String(a.studentId || '').trim().toLowerCase() === studentBizId.toLowerCase()) ||
-              (studentDbId && String(a.studentId || '').trim().toLowerCase() === studentDbId.toLowerCase()) ||
-              (studentName && String(a.student || '').trim().toLowerCase() === studentName.toLowerCase());
-            if (matches) {
-              if (studentData.commencementDate) a.commencementDate = studentData.commencementDate;
-              if (studentData.completionDate) a.expectedCompletionDate = studentData.completionDate;
-              if (isCompleted) {
-                a.status = 'Completed';
-                a.appointmentOutcome = 'successful';
-              } else if (['Withdrawn', 'Student Withdraw', 'Student Withdrawn'].includes(studentData.placementStatus)) {
-                a.status = 'Withdrawn';
-                a.appointmentOutcome = 'student_withdrawal';
-              } else if (['Industry Rejected', 'Declined'].includes(studentData.placementStatus)) {
-                a.status = 'Industry Rejected';
-                a.appointmentOutcome = 'industry_rejected';
-              } else if (['Student Missed Appointment', 'No Show'].includes(studentData.placementStatus)) {
-                a.status = 'No Show';
-                a.appointmentOutcome = 'student_missed';
-              } else if (studentData.placementStatus === 'Not Suitable Site') {
-                a.status = 'Not Suitable Site';
-                a.appointmentOutcome = 'not_suitable_site';
-              } else if (studentData.placementStatus === 'Placement Started') {
-                a.status = 'Confirmed';
-              }
-              // If student account status is Inactive/Suspended/Graduated, mark appointments as inactive
-              if (isInactive && !['Completed', 'Placement Completed'].includes(a.status)) {
-                a.status = 'Inactive';
-                a.appointmentOutcome = 'inactive';
-              }
-              wfModified = true;
-            }
-          });
-
           (wf.requests || []).forEach((r) => {
-            const matches =
-              (studentBizId && String(r.studentId || '').trim().toLowerCase() === studentBizId.toLowerCase()) ||
-              (studentDbId && String(r.studentId || '').trim().toLowerCase() === studentDbId.toLowerCase()) ||
-              (studentName && String(r.student || '').trim().toLowerCase() === studentName.toLowerCase());
+            const matches = ids.includes(r.studentId) && !['Closed', 'Completed', 'Cancelled', 'Rejected',
+              'Student Withdraw', 'Industry Rejected', 'Student Missed Appointment', 'Not Suitable Site'].includes(r.status);
             if (matches) {
               if (Array.isArray(studentData.contactedIndustries) && studentData.contactedIndustries.length > 0) {
                 if (!r.contactedIndustries) r.contactedIndustries = [];
@@ -947,65 +669,9 @@ export class StudentService {
           }
         }
 
-        // 2. Update standalone AppointmentModel
-        if (studentData.placementStatus) {
-          try {
-            const AppointmentModel = (await import('../appointment/appointment.model.js')).default;
-            if (AppointmentModel) {
-              const apptUpdate = {};
-              if (isCompleted) {
-                apptUpdate.status = 'Completed';
-                apptUpdate.appointmentOutcome = 'successful';
-              } else if (['Withdrawn', 'Student Withdraw', 'Student Withdrawn'].includes(studentData.placementStatus)) {
-                apptUpdate.status = 'Withdrawn';
-                apptUpdate.appointmentOutcome = 'student_withdrawal';
-              } else if (['Industry Rejected', 'Declined'].includes(studentData.placementStatus)) {
-                apptUpdate.status = 'Industry Rejected';
-                apptUpdate.appointmentOutcome = 'industry_rejected';
-              } else if (['Student Missed Appointment', 'No Show'].includes(studentData.placementStatus)) {
-                apptUpdate.status = 'No Show';
-                apptUpdate.appointmentOutcome = 'student_missed';
-              } else if (studentData.placementStatus === 'Not Suitable Site') {
-                apptUpdate.status = 'Not Suitable Site';
-                apptUpdate.appointmentOutcome = 'not_suitable_site';
-              } else if (studentData.placementStatus === 'Placement Started') {
-                apptUpdate.status = 'Confirmed';
-              }
-              if (Object.keys(apptUpdate).length > 0) {
-                await AppointmentModel.updateMany(
-                  {
-                    $or: [
-                      ...(studentBizId ? [{ studentId: studentBizId }, { studentId: new RegExp(`^${studentBizId}$`, 'i') }] : []),
-                      ...(studentName ? [{ student: studentName }, { student: new RegExp(`^${studentName}$`, 'i') }] : []),
-                    ],
-                  },
-                  { $set: apptUpdate },
-                  { runValidators: false }
-                );
-              }
-            }
-          } catch (_) {}
-        }
-
-        // 3. Update PaymentModel & trigger sync
-        try {
-          const PaymentModel = (await import('../payment/payment.model.js')).default;
-          if (PaymentModel && studentData.placementStatus) {
-            await PaymentModel.updateMany(
-              {
-                $or: [
-                  ...(studentBizId ? [{ studentId: studentBizId }] : []),
-                  ...(studentDbId && mongoose.Types.ObjectId.isValid(studentDbId) ? [{ student: studentDbId }] : []),
-                ],
-              },
-              { placementStatus: studentData.placementStatus },
-              { runValidators: false }
-            );
-          }
-          const { syncChargeableStudents } = await import('../payment/payment.service.js');
-          await syncChargeableStudents();
-        } catch (_) {}
-      } catch (_) {}
+      } catch (error) {
+        console.warn('[StudentService] Request priority sync failed:', error.message);
+      }
     }
 
     // Sync student name & phone to linked User account
@@ -1023,6 +689,7 @@ export class StudentService {
       } catch (_) {}
     }
 
+    await projectStudents([student]);
     return sanitizeStudentDataForRole(student, role);
   }
 

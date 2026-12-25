@@ -1,3 +1,4 @@
+import { projectStudents } from '../student/currentPlacement.service.js';
 import jwt from 'jsonwebtoken';
 import UserModel from '../user/user.model.js';
 import StudentModel from '../student/student.model.js';
@@ -137,35 +138,12 @@ export class AuthService {
           matched = await RtoModel.findOne({
             name: { $regex: `^${cleanRto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
           });
-          if (!matched) {
-            matched = await RtoModel.findOne({
-              name: { $regex: cleanRto.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' },
-            });
-          }
         }
 
         if (matched) {
           boundRtoId = matched._id;
           boundRtoName = matched.name;
 
-          // Auto-link any existing students in the database whose assignedRto or institute matches this RTO
-          try {
-            const cleanName = matched.name.trim();
-            const escaped = cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            await StudentModel.updateMany(
-              {
-                $or: [
-                  { assignedRto: { $regex: escaped, $options: 'i' } },
-                  { institute: { $regex: escaped, $options: 'i' } },
-                  { rtoId: matched._id },
-                ],
-                $or: [{ rtoId: null }, { rtoId: { $exists: false } }],
-              },
-              { $set: { rtoId: matched._id, assignedRto: matched.name } }
-            );
-          } catch (linkErr) {
-            console.error('Error auto-linking students on RTO signup:', linkErr.message);
-          }
         }
       } catch (_) {}
     }
@@ -519,6 +497,7 @@ export class AuthService {
 
     // 4. Check if student profile exists in StudentModel (added by Admin/RTO)
     const student = await StudentModel.findOne({ emailAddress: normEmail });
+    if (student) await projectStudents([student]);
     if (student) {
       const studentName = student.name || `${student.firstName || ''} ${student.lastName || ''}`.trim();
       const rtoDisplay = student.assignedRto || student.institute || matchedRto?.name || 'Registered Training Organisation';

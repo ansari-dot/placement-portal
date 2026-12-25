@@ -1,3 +1,5 @@
+import { statusFields, workflowFields } from '../student/currentPlacement.service.js';
+import { buildCanonicalStatusMap } from '../student/canonicalStatus.service.js';
 import UserModel from './user.model.js';
 import NotificationModel from '../notification/notification.model.js';
 import StudentModel from '../student/student.model.js';
@@ -535,6 +537,7 @@ export class UserService {
         {
           _id: 1,
           studentId: 1,
+          ...statusFields,
           assignedCoordinator: 1,
           assignedCoordinatorName: 1,
           internshipPriority: 1,
@@ -548,33 +551,17 @@ export class UserService {
       WorkflowModel.find(
         {},
         {
-          'internships.studentId': 1,
-          'internships.company': 1,
-          'internships.status': 1,
-          'appointments.studentId': 1,
-          'appointments.company': 1,
-          'requests.studentId': 1,
-          'requests.priority': 1,
-          'requests.status': 1,
-          'requests.contactedIndustries': 1,
+          ...workflowFields,
         }
       ).lean(),
       IndustryModel.find({}, { _id: 1, name: 1, createdBy: 1, industryCategory: 1, onboardedBy: 1 }).lean(),
       RTOModel.find({}, { _id: 1, name: 1, createdBy: 1, onboardedBy: 1 }).lean(),
     ]);
 
-    const activelyPlacedStudentIds = new Set();
+    const statuses = buildCanonicalStatusMap(allStudents, allWorkflows);
     const workflowInactiveStudentIds = new Set();
     const workflowSnoozedStudentIds = new Set();
-    const activePlacementStatuses = new Set(['active', 'waiting to join', 'joined', 'on hold', 'placement started']);
-
     for (const wf of allWorkflows) {
-      for (const intern of wf.internships || []) {
-        const internStatus = (intern.status || 'Active').trim().toLowerCase();
-        if (activePlacementStatuses.has(internStatus) && intern.studentId) {
-          activelyPlacedStudentIds.add(intern.studentId.trim().toLowerCase());
-        }
-      }
       for (const req of wf.requests || []) {
         if (!req.studentId) continue;
         const sKey = req.studentId.trim().toLowerCase();
@@ -605,15 +592,7 @@ export class UserService {
         return false;
       });
 
-      const isStudentPlaced = (s) => {
-        const bizId = (s.studentId || '').trim().toLowerCase();
-        const dbId = s._id.toString().toLowerCase();
-        return (
-          (s.placementStatus || '').trim().toLowerCase() === 'placement started' ||
-          activelyPlacedStudentIds.has(bizId) ||
-          activelyPlacedStudentIds.has(dbId)
-        );
-      };
+      const isStudentPlaced = s => statuses.get(String(s._id)) === 'Placement Started';
 
       const isStudentInactive = (s) => {
         const bizId = (s.studentId || '').trim().toLowerCase();

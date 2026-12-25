@@ -605,7 +605,6 @@ export default function WorkflowPage() {
 
       const matchingRequests = findRequestsForStudent(stu);
       const matchingAppointments = findAppointmentsForStudent(stu);
-      const activeRequests = matchingRequests.filter((request) => !['Inactive', 'Snooze'].includes(request.priority));
       const rawContacted = [
         ...(matchingRequests.flatMap((r) => r.contactedIndustries || [])),
         ...(Array.isArray(stu.contactedIndustries) ? stu.contactedIndustries : []),
@@ -622,11 +621,6 @@ export default function WorkflowPage() {
           contactedIndustries.push(ci);
         }
       }
-
-      const hasRequest = activeRequests.length > 0;
-      const hasContacted = contactedIndustries.length > 0;
-
-      const now = new Date();
 
       // ── Internship records for this student ──────────────────────────────
       const matchingInternships = (workflow?.internships || []).filter((i) => {
@@ -657,205 +651,7 @@ export default function WorkflowPage() {
         'Industry Rejected',
         'Student Missed Appointment',
       ];
-      const ACTIVE_APPT_STATUSES = ['Scheduled', 'Confirmed'];
-
-      // ── Status determination: Active states take precedence over past terminal events ──
-
-      // ── Date-based placement completion check ──
-      const endPassed = sortedAppointments.some((a) => {
-        if (TERMINAL_APPT_STATUSES.includes(a.status)) return false;
-        let end = a.expectedCompletionDate ? new Date(a.expectedCompletionDate) : null;
-        if ((!end || isNaN(end.getTime())) && a.commencementDate) {
-          const derivedEndStr = calculatePlacementEndDate(
-            a.commencementDate,
-            stu.placementHours,
-            stu.availabilityDays,
-            stu.availabilityFrom,
-            stu.availabilityTo,
-            { requireCompleteSchedule: true }
-          );
-          if (derivedEndStr) end = new Date(derivedEndStr);
-        }
-        const comm = a.commencementDate ? new Date(a.commencementDate) : null;
-        return end && !isNaN(end.getTime()) && end < now && (!comm || isNaN(comm.getTime()) || comm <= now);
-      }) || matchingInternships.some((i) => {
-        if (['Cancelled', 'Withdrawn', 'Declined'].includes(i.status)) return false;
-        const end = i.end ? new Date(i.end) : null;
-        const comm = i.start ? new Date(i.start) : null;
-        return end && !isNaN(end.getTime()) && end < now && (!comm || isNaN(comm.getTime()) || comm <= now);
-      });
-
-      // Placement Completed
-      const hasCompleted =
-        ['Placement Completed', 'Completed'].includes(stu.canonicalStatus) ||
-        ['Placement Completed', 'Completed'].includes(stu.canonicalPlacementStatus) ||
-        ['Placement Completed', 'Completed'].includes(stu.placementStatus) ||
-        endPassed ||
-        matchingInternships.some((i) => ['Completed', 'Placement Completed'].includes(i.status)) ||
-        sortedAppointments.some(
-          (a) =>
-            ['Completed', 'Placement Completed'].includes(a.status) ||
-            (a.appointmentOutcome === 'successful' && a.status === 'Completed')
-        );
-
-      const hasActiveInternship = matchingInternships.some((i) => ['Active', 'Placement Started', 'Joined'].includes(i.status));
-
-      // Placement Started — active placement or confirmed appointment past commencement date
-      const hasStartedPlacement =
-        !hasCompleted && (
-          hasActiveInternship ||
-          matchingInternships.some((i) =>
-            (
-              i.start &&
-              !['Declined', 'Industry Rejected', 'Student Missed Appointment', 'Withdrawn', 'Student Withdraw', 'Student Withdrawn', 'Cancelled', 'Completed', 'Placement Completed', 'Not Suitable Site'].includes(i.status) &&
-              !isNaN(new Date(i.start).getTime()) &&
-              new Date(i.start) <= now
-            )
-          ) ||
-          sortedAppointments.some((a) => {
-            if (TERMINAL_APPT_STATUSES.includes(a.status)) return false;
-            if (['Completed', 'Placement Completed', 'Cancelled'].includes(a.status)) return false;
-            if (a.status === 'Confirmed' && a.commencementDate) {
-              const cDate = new Date(a.commencementDate);
-              return !isNaN(cDate.getTime()) && cDate <= now;
-            }
-            return false;
-          })
-        );
-
-      // Appointment Successful — outcome confirmed / successful, pending commencement
-      const hasApptSuccessful =
-        !hasCompleted && !hasStartedPlacement &&
-        sortedAppointments.some((a) =>
-          !TERMINAL_APPT_STATUSES.includes(a.status) &&
-          (a.appointmentOutcome === 'successful' || a.status === 'Confirmed')
-        );
-
-      // Appointment Scheduled — active upcoming appointment (Scheduled / Rescheduled)
-      const hasScheduledAppt =
-        !hasCompleted && !hasStartedPlacement && !hasApptSuccessful &&
-        sortedAppointments.some((a) =>
-          !TERMINAL_APPT_STATUSES.includes(a.status) &&
-          (a.status === 'Scheduled' || a.status === 'Rescheduled' ||
-            (a.date && !['Cancelled', 'Withdrawn', 'Student Withdraw', 'Student Withdrawn', 'Declined', 'No Show', 'Not Suitable Site', 'Industry Rejected', 'Student Missed Appointment'].includes(a.status)))
-        );
-
-      // Active contact in progress (e.g. new industry added after withdrawal)
-      const hasActiveContact = contactedIndustries.some((ci) =>
-        !['Student Withdraw', 'Withdrawn', 'Student Withdrawn', 'Industry Rejected', 'Declined', 'Not Suitable Site', 'Student Missed Appointment', 'No Show'].includes(ci.response)
-      );
-
-      // Active placement, appointment, or active contact presence protects forward progress
-      const hasActivePlacementOrAppt = hasStartedPlacement || hasApptSuccessful || hasScheduledAppt || hasActiveContact;
-
-      // Student Withdraw — only applies if there is NO active placement or appointment
-      const hasStudentWithdraw =
-        !hasCompleted && !hasActivePlacementOrAppt && (
-          ['Student Withdraw', 'Student Withdrawn', 'Withdrawn'].includes(stu.placementStatus) ||
-          matchingInternships.some((i) =>
-            ['Withdrawn', 'Student Withdraw', 'Student Withdrawn'].includes(i.status)
-          ) ||
-          sortedAppointments.some((a) =>
-            ['Withdrawn', 'Student Withdraw', 'Student Withdrawn'].includes(a.status) ||
-            a.appointmentOutcome === 'student_withdrawal' ||
-            a.cancellationType === 'withdrawn'
-          )
-        );
-
-      // Not Suitable Site — site was deemed inappropriate
-      const hasNotSuitableSite =
-        !hasCompleted && !hasActivePlacementOrAppt && !hasStudentWithdraw && (
-          stu.placementStatus === 'Not Suitable Site' ||
-          matchingInternships.some((i) => i.status === 'Not Suitable Site') ||
-          sortedAppointments.some((a) =>
-            a.status === 'Not Suitable Site' ||
-            a.appointmentOutcome === 'not_suitable_site' ||
-            (a.status === 'Declined' && a.cancellationTypeLabel === 'Not Suitable Site')
-          )
-        );
-
-      // Industry Rejected — industry declined the student
-      const hasIndustryRejected =
-        !hasCompleted && !hasActivePlacementOrAppt && !hasStudentWithdraw && !hasNotSuitableSite && (
-          ['Industry Rejected', 'Declined'].includes(stu.placementStatus) ||
-          matchingInternships.some((i) => ['Declined', 'Industry Rejected'].includes(i.status)) ||
-          sortedAppointments.some((a) =>
-            ['Industry Rejected', 'Declined'].includes(a.status) ||
-            (a.status === 'Declined' && a.appointmentOutcome !== 'not_suitable_site') ||
-            a.appointmentOutcome === 'industry_rejected' ||
-            (a.cancellationType === 'industry' && a.status === 'Cancelled')
-          )
-        );
-
-      // Student Missed Appointment — No Show
-      const hasStudentMissed =
-        !hasCompleted && !hasActivePlacementOrAppt &&
-        !hasNotSuitableSite &&
-        !hasStudentWithdraw &&
-        !hasIndustryRejected &&
-        (
-          ['Student Missed Appointment', 'No Show'].includes(stu.placementStatus) ||
-          matchingInternships.some((i) => ['No Show', 'Student Missed Appointment'].includes(i.status)) ||
-          sortedAppointments.some((a) =>
-            ['No Show', 'Student Missed Appointment'].includes(a.status) ||
-            a.appointmentOutcome === 'student_missed'
-          )
-        );
-
-      // ── Derive final status ───────────────────────────────────────────────
-      let dynamicPlacementStatus = 'Awaiting';
-
-      // ── Check request priority — Snooze/Inactive override all workflow statuses ──
-      const sortedMatchingRequests = [...matchingRequests].sort((a, b) => {
-        const aDate = new Date(a.updatedAt || a.createdAt || a.date || 0).getTime();
-        const bDate = new Date(b.updatedAt || b.createdAt || b.date || 0).getTime();
-        return bDate - aDate;
-      });
-      const latestRequest = sortedMatchingRequests[0];
-      const studentReqPriority = latestRequest?.priority || null;
-
-      const isSnoozedOrInactive =
-        stu.snoozed === true ||
-        stu.status === 'Inactive' ||
-        stu.internshipPriority === 'Inactive' ||
-        stu.internshipPriority === 'Snooze' ||
-        studentReqPriority === 'Inactive' ||
-        studentReqPriority === 'Snooze' ||
-        (stuDbId && inactiveSnoozedStudentKeys.has(stuDbId)) ||
-        (stuBizId && inactiveSnoozedStudentKeys.has(stuBizId)) ||
-        (stuName && inactiveSnoozedStudentKeys.has(stuName));
-
-      if (isSnoozedOrInactive) {
-        dynamicPlacementStatus = 'N/A';
-      } else if (hasCompleted) {
-        dynamicPlacementStatus = 'Placement Completed';
-      } else if (hasStartedPlacement) {
-        dynamicPlacementStatus = 'Placement Started';
-      } else if (hasApptSuccessful) {
-        dynamicPlacementStatus = 'Appointment Successful';
-      } else if (hasScheduledAppt) {
-        dynamicPlacementStatus = 'Appointment Scheduled';
-      } else if (hasActiveContact) {
-        dynamicPlacementStatus = 'Industry Contacted';
-      } else if (hasStudentWithdraw) {
-        dynamicPlacementStatus = 'Student Withdraw';
-      } else if (hasNotSuitableSite) {
-        dynamicPlacementStatus = 'Not Suitable Site';
-      } else if (hasIndustryRejected) {
-        dynamicPlacementStatus = 'Industry Rejected';
-      } else if (hasStudentMissed) {
-        dynamicPlacementStatus = 'Student Missed Appointment';
-      } else if (hasContacted) {
-        dynamicPlacementStatus = 'Industry Contacted';
-      } else if (hasRequest) {
-        dynamicPlacementStatus = 'In Progress';
-      } else if (stu.rto && (stu.course || stu.courseQualification)) {
-        // No request yet, but the student's core profile (RTO + course) is
-        // complete enough to start the placement process.
-        dynamicPlacementStatus = 'Awaiting';
-      } else {
-        dynamicPlacementStatus = 'Awaiting';
-      }
+      const dynamicPlacementStatus = stu.canonicalStatus || stu.canonicalPlacementStatus || stu.placementStatus || 'Awaiting';
 
       // Resolve student's current active company
       const activeAppt = sortedAppointments.find((a) =>
@@ -876,7 +672,7 @@ export default function WorkflowPage() {
         activeInt?.company ||
         activeAppt?.company ||
         activeContact?.organizationName ||
-        (hasStudentWithdraw || hasIndustryRejected || hasStudentMissed || hasNotSuitableSite ? '' : (stu.company || ''));
+        (TERMINAL_APPT_STATUSES.includes(dynamicPlacementStatus) ? '' : (stu.company || ''));
 
       return {
         ...stu,
@@ -1029,7 +825,7 @@ export default function WorkflowPage() {
           rto: req.rto || '',
           priority: req.priority || 'Normal',
           status: req.status || 'New',
-          studentCanonicalStatus: student?.canonicalStatus || student?.canonicalPlacementStatus || req.studentCanonicalStatus || student?.placementStatus || 'Awaiting',
+          studentCanonicalStatus: req.studentCanonicalStatus || student?.canonicalStatus || student?.canonicalPlacementStatus || student?.placementStatus || 'Awaiting',
           notes: req.notes || '',
           contactedIndustries: (() => {
             const combinedReqContacts = [
@@ -1177,7 +973,7 @@ export default function WorkflowPage() {
           linkedReqStatus: appt.linkedReqStatus || '',
           industryContactId: appt.industryContactId || '',
           status: appt.status || 'Scheduled',
-          studentCanonicalStatus: matchedStudent?.canonicalStatus || matchedStudent?.canonicalPlacementStatus || appt.studentCanonicalStatus || matchedStudent?.placementStatus || 'Awaiting',
+          studentCanonicalStatus: appt.studentCanonicalStatus || matchedStudent?.canonicalStatus || matchedStudent?.canonicalPlacementStatus || matchedStudent?.placementStatus || 'Awaiting',
           commencementDate: appt.commencementDate || '',
           expectedCompletionDate: appt.expectedCompletionDate || '',
           appointmentOutcome: appt.appointmentOutcome || '',
@@ -1252,7 +1048,7 @@ export default function WorkflowPage() {
         return (
           (sDbId && targetId && sDbId === targetId) ||
           (sBizId && targetId && sBizId === targetId) ||
-          (sName && targetName && sName === targetName)
+          (!targetId && sName && targetName && sName === targetName)
         );
       });
 
@@ -1273,28 +1069,15 @@ export default function WorkflowPage() {
         const iId = norm(i.id || i._id);
         const aId = norm(appt.id || appt._id);
         const iApptId = norm(i.apptId || i._appointmentId);
-        const sameStudent = (norm(i.studentId) === targetId || norm(i.student) === targetName);
+        const sameStudent = targetId && norm(i.studentId) === targetId;
         const sameCompany = norm(i.company) && norm(appt.company) && norm(i.company) === norm(appt.company);
         return (iId && aId && iId === aId) || (iApptId && aId && iApptId === aId) || (sameStudent && sameCompany);
       });
 
-      // ── Resolve the correct status from appointment fields ─────────────────
+      const currentStatus = appt.studentCanonicalStatus || stuMatch?.canonicalStatus ||
+        matchingInt?.studentCanonicalStatus || stuMatch?.placementStatus || 'Awaiting';
       const resolveApptStatus = (a) => {
-        const endDatePassed =
-          (calculatedEnd && !isNaN(new Date(calculatedEnd).getTime()) && new Date(calculatedEnd) < new Date()) ||
-          (a.expectedCompletionDate && !isNaN(new Date(a.expectedCompletionDate).getTime()) && new Date(a.expectedCompletionDate) < new Date());
-
-        if (
-          a.status === 'Completed' ||
-          a.status === 'Placement Completed' ||
-          matchingInt?.status === 'Completed' ||
-          matchingInt?.status === 'Placement Completed' ||
-          stuMatch?.canonicalStatus === 'Placement Completed' ||
-          stuMatch?.canonicalPlacementStatus === 'Placement Completed' ||
-          stuMatch?.placementStatus === 'Placement Completed' ||
-          stuMatch?.placementStatus === 'Completed' ||
-          endDatePassed
-        ) {
+        if (a.status === 'Completed' || a.status === 'Placement Completed') {
           return { status: 'Completed', cancellationReason: '', cancellationType: '' };
         }
         if (a.status === 'Not Suitable Site' || (a.status === 'Declined' && a.appointmentOutcome === 'not_suitable_site')) {
@@ -1314,17 +1097,8 @@ export default function WorkflowPage() {
         if (a.status === 'No Show' || a.status === 'Student Missed Appointment') {
           return { status: 'Student Missed Appointment', cancellationReason: 'Student did not show up for appointment', cancellationType: 'student' };
         }
-        if (matchingInt?.status && norm(matchingInt.company) === norm(a.company)) {
-          return { status: matchingInt.status, cancellationReason: '', cancellationType: '' };
-        }
-        if (a.commencementDate && new Date(a.commencementDate) <= new Date()) {
-          return { status: 'Placement Started', cancellationReason: '', cancellationType: '' };
-        }
-        if (a.status === 'Confirmed' || a.appointmentOutcome === 'successful') {
-          return { status: 'Appointment Successful', cancellationReason: '', cancellationType: '' };
-        }
-        if (a.commencementDate) return { status: 'Waiting to Join', cancellationReason: '', cancellationType: '' };
-        return { status: 'Waiting to Join', cancellationReason: '', cancellationType: '' };
+        return { status: currentStatus === 'Placement Completed' ? 'Completed' : currentStatus,
+          cancellationReason: '', cancellationType: '' };
       };
 
       // ── Every appointment gets its own row — never overwrite an existing one.
@@ -1343,14 +1117,14 @@ export default function WorkflowPage() {
         intId: (matchingInt && norm(matchingInt.company) === norm(appt.company) && matchingInt.intId) || (appt.apptId ? `PL-${appt.apptId.replace(/^(APPT|INT|PL)[-_]*/i, '')}` : `PL-${String(result.length + 1).padStart(3, '0')}`),
         student: studentName,
         studentId: studentId,
-        studentCanonicalStatus: isCompletedPlacement ? 'Placement Completed' : (status === 'Placement Started' ? 'Placement Started' : (stuMatch?.canonicalStatus || stuMatch?.canonicalPlacementStatus || appt.studentCanonicalStatus || matchingInt?.studentCanonicalStatus || stuMatch?.placementStatus || 'Awaiting')),
-        canonicalStatus: isCompletedPlacement ? 'Placement Completed' : (status === 'Placement Started' ? 'Placement Started' : (stuMatch?.canonicalStatus || stuMatch?.canonicalPlacementStatus || appt.studentCanonicalStatus || matchingInt?.studentCanonicalStatus || stuMatch?.placementStatus || 'Awaiting')),
+        studentCanonicalStatus: currentStatus,
+        canonicalStatus: currentStatus,
         company: appt.company || matchingInt?.company || 'Unknown Company',
         title: matchingInt?.title || appt.position || 'Internship Placement',
         rto: matchingInt?.rto || appt.rto || 'TBD',
         status: status,
-        start: (matchingInt && norm(matchingInt.company) === norm(appt.company) && matchingInt.start) || startDate,
-        end: (matchingInt && norm(matchingInt.company) === norm(appt.company) && matchingInt.end) || calculatedEnd,
+        start: startDate || matchingInt?.start || '',
+        end: appt.expectedCompletionDate || matchingInt?.end || calculatedEnd,
         duration: duration,
         workType: matchingInt?.workType || appt.meetingType || 'In-Person',
         location: matchingInt?.location || appt.location || 'TBD',
@@ -1402,7 +1176,7 @@ export default function WorkflowPage() {
       dedupedResult.push(item);
     }
     return dedupedResult;
-  }, [workflow, isAdmin, selectedCoordinator, visibleStudentKeySet, visibleWorkflowStudents, inactiveSnoozedStudentKeys, isRecordInactiveOrSnoozed]);
+  }, [workflow, isAdmin, selectedCoordinator, visibleStudentKeySet, visibleWorkflowStudents, isRecordInactiveOrSnoozed]);
 
   // ─── Request handlers ──────────────────────────────────────────────────────
 
@@ -1797,48 +1571,13 @@ export default function WorkflowPage() {
     try {
       const result = await updateInternship(wfId, internshipId, internshipData);
 
-      // Find student and synchronize StudentModel placementStatus
-      if (internshipData.status) {
-        const allInts = workflow?.internships || [];
-        const allAppts = workflow?.appointments || [];
-        const matched = allInts.find(i => String(i._id) === String(internshipId) || i.intId === internshipId || String(i.id) === String(internshipId)) ||
-                        allAppts.find(a => String(a._id) === String(internshipId) || a.apptId === internshipId || String(a.id) === String(internshipId));
-        const stuName = internshipData.student || matched?.student;
-        const stuId = internshipData.studentId || matched?.studentId;
-
-        const canonicalStatus =
-          ['Withdrawn', 'Student Withdraw', 'Student Withdrawn'].includes(internshipData.status) ? 'Student Withdraw' :
-          ['Declined', 'Industry Rejected'].includes(internshipData.status) ? 'Industry Rejected' :
-          ['Student Missed Appointment', 'No Show'].includes(internshipData.status) ? 'Student Missed Appointment' :
-          internshipData.status === 'Not Suitable Site' ? 'Not Suitable Site' :
-          ['Placement Completed', 'Completed'].includes(internshipData.status) ? 'Placement Completed' :
-          ['Placement Started', 'Active', 'Joined'].includes(internshipData.status) ? 'Placement Started' :
-          ['Waiting to Join'].includes(internshipData.status) ? 'Waiting to Join' :
-          internshipData.status;
-
-        const targetStu = (workflowStudents || []).find(s =>
-          (stuId && (s.studentId === stuId || String(s._id || s.id) === String(stuId))) ||
-          (stuName && (s.name?.trim().toLowerCase() === String(stuName).trim().toLowerCase() ||
-           `${s.firstName || ''} ${s.lastName || ''}`.trim().toLowerCase() === String(stuName).trim().toLowerCase()))
-        );
-
-        const stuDbId = targetStu?.id || targetStu?._id || stuId;
-        if (stuDbId) {
-          try {
-            await updateStudent(stuDbId, { placementStatus: canonicalStatus });
-          } catch (_) {}
-        }
-      }
-
       await refreshWorkflowData();
-      notifyPlacementDataChanged();
-      notifyPlacementDataChanged();
       return result.data;
     } catch (err) {
       console.error('Failed to update internship:', err);
       throw err;
     }
-  }, [workflowId, workflow, workflowStudents, refreshWorkflowData]);
+  }, [workflowId, workflow, refreshWorkflowData]);
 
   const handleDeleteInternship = useCallback(async (internshipId) => {
     const wfId = workflowId || workflow?._id || workflow?.id || 'default';

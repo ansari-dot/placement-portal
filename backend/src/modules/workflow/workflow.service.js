@@ -13,8 +13,8 @@ import {
   calculateLifecycleStatus,
   updateStudentLifecycleStatus,
 } from '../student/studentStatus.service.js';
-import { CANONICAL_STATUSES } from '../student/canonicalStatus.constants.js';
-import { resolveCanonicalStudentStatus, buildCanonicalStatusMap } from '../student/canonicalStatus.service.js';
+import { applyStatus, statusFields, updatePlacementDates, workflowFields } from '../student/currentPlacement.service.js';
+import { buildCanonicalStatusMap, linkedInternship, placementLabel, placementDay } from '../student/canonicalStatus.service.js';
 
 // ===== ID Generators =====
 export const generateReqId = async () => {
@@ -80,61 +80,32 @@ export const createWorkflow = async (workflowData) => {
     return workflow;
 };
 
+async function projectWorkflows(workflows, statusWorkflows = workflows) {
+    const students = await StudentModel.find({}, statusFields).lean();
+    const statuses = buildCanonicalStatusMap(students, statusWorkflows);
+    for (const wf of workflows) {
+        for (const field of Object.keys(workflowFields)) {
+            for (const row of wf[field] || []) {
+                row.studentCanonicalStatus = statuses.get(String(row.studentId || '').trim().toLowerCase()) || 'Awaiting';
+            }
+        }
+        for (const student of wf.students || []) {
+            applyStatus(student, statuses.get(String(student._id || student.id)) || 'Awaiting');
+        }
+    }
+    return workflows;
+}
+
 export const getAllWorkflows = async () => {
-    return await WorkflowModel.find().sort({ createdAt: -1 }).populate("students");
+    const workflows = await WorkflowModel.find().sort({ createdAt: -1 }).populate('students');
+    return projectWorkflows(workflows.map(w => w.toObject()));
 };
 
 export const getWorkflowById = async (id) => {
-    const workflow = await WorkflowModel.findById(id).populate("students");
+    const workflow = await WorkflowModel.findById(id).populate('students');
     if (!workflow) return null;
-    try {
-        const allStudents = await StudentModel.find({}, { studentId: 1, enrollmentId: 1, name: 1, firstName: 1, lastName: 1, status: 1, placementStatus: 1, snoozed: 1, internshipPriority: 1, placementHours: 1, availabilityDays: 1, availabilityFrom: 1, availabilityTo: 1 }).lean();
-        const workflows = await WorkflowModel.find({}, { requests: 1, appointments: 1, internships: 1 }).lean();
-        const statusMap = buildCanonicalStatusMap(allStudents, workflows);
-        const wfObj = workflow.toObject ? workflow.toObject() : { ...workflow };
-
-        const lookupCanonical = (item) => {
-            if (!item) return CANONICAL_STATUSES.AWAITING;
-            const sName = String(item.student || item.studentName || item.name || '').trim();
-            const sId = String(item.studentId || item.id || '').trim();
-            const sDbId = String(item.studentDbId || '').trim();
-            return (
-                statusMap.get(sId) ||
-                statusMap.get(sId.toLowerCase()) ||
-                statusMap.get(sDbId) ||
-                statusMap.get(sName) ||
-                statusMap.get(sName.toLowerCase()) ||
-                CANONICAL_STATUSES.AWAITING
-            );
-        };
-
-        if (Array.isArray(wfObj.requests)) {
-            wfObj.requests.forEach((r) => {
-                r.studentCanonicalStatus = lookupCanonical(r);
-            });
-        }
-        if (Array.isArray(wfObj.appointments)) {
-            wfObj.appointments.forEach((a) => {
-                a.studentCanonicalStatus = lookupCanonical(a);
-            });
-        }
-        if (Array.isArray(wfObj.internships)) {
-            wfObj.internships.forEach((i) => {
-                i.studentCanonicalStatus = lookupCanonical(i);
-            });
-        }
-        if (Array.isArray(wfObj.students)) {
-            wfObj.students.forEach((s) => {
-                const canon = lookupCanonical(s);
-                s.canonicalStatus = canon;
-                s.canonicalPlacementStatus = canon;
-                s.placementStatus = canon;
-            });
-        }
-        return wfObj;
-    } catch (_) {
-        return workflow;
-    }
+    const records = await WorkflowModel.find({}, workflowFields).lean();
+    return (await projectWorkflows([workflow.toObject()], records))[0];
 };
 
 export const updateWorkflow = async (id, workflowData) => {
@@ -819,6 +790,11 @@ export const updateAppointment = async (workflowId, appointmentId, appointmentDa
     const appt = workflow.appointments[appointmentIndex];
     const actualDbId = appt._id;
 
+    const saveDates = updatePlacementDates(workflow, { appt }, appointmentData);
+    if (saveDates && Object.keys(appointmentData).every(k => ['commencementDate', 'expectedCompletionDate'].includes(k))) {
+        await saveDates();
+        return appt;
+    }
     Object.assign(workflow.appointments[appointmentIndex], appointmentData);
     await workflow.save({ validateBeforeSave: false });
 
@@ -884,7 +860,8 @@ export const updateAppointment = async (workflowId, appointmentId, appointmentDa
                 );
                 
                 // Also update placementStatus for backward compatibility
-                studentDoc.placementStatus = 'Placement Started';
+                studentDoc.placementStatus = appt.commencementDate && appt.commencementDate <= placementDay()
+                    ? 'Placement Started' : 'Appointment Successful';
                 await studentDoc.save();
             } catch (saveErr) {
                 console.error(
@@ -1022,11 +999,7 @@ export const updateAppointment = async (workflowId, appointmentId, appointmentDa
         // Update matching internships in workflow.internships
         if (workflow.internships && workflow.internships.length > 0) {
             workflow.internships.forEach((int) => {
-                const isStudentMatch =
-                    (studentId && (int.studentId === studentId || int.id === studentId)) ||
-                    (studentName && int.student && int.student.trim().toLowerCase() === studentName);
-                const isCompanyMatch = !companyName || (int.company && (int.company.trim().toLowerCase() === companyName || int.company.trim().toLowerCase().includes(companyName) || companyName.includes(int.company.trim().toLowerCase())));
-                if (isStudentMatch && isCompanyMatch) {
+                if (linkedInternship(appt, workflow.internships, workflow.appointments) === int) {
                     int.status = outcomeStatusLabel;
                     int.cancellationReason = appointmentData.notes || appointmentData.cancellationReason || '';
                     int.cancellationType = outcome === 'student_withdrawal' ? 'withdrawn' : outcome === 'industry_rejected' ? 'industry' : 'student';
@@ -1142,8 +1115,10 @@ export const updateAppointment = async (workflowId, appointmentId, appointmentDa
     }
 
     try {
-        const { syncChargeableStudents } = await import('../payment/payment.service.js');
-        syncChargeableStudents().catch(e => console.warn('[Workflow] Payment sync error on updateAppointment:', e.message));
+        if (appointmentData.status || appointmentData.appointmentOutcome) {
+            const { syncChargeableStudents } = await import('../payment/payment.service.js');
+            syncChargeableStudents().catch(e => console.warn('[Workflow] Payment sync error on updateAppointment:', e.message));
+        }
     } catch (e) { }
 
     return workflow.appointments[appointmentIndex];
@@ -1322,55 +1297,15 @@ export const updateInternship = async (workflowId, internshipId, internshipData)
     }
     if (!workflow) return null;
 
-    // Helper to map internship status to canonical Student placementStatus
-    const mapToStudentPlacementStatus = (status, hasCommencement) => {
-        if (!status) return hasCommencement ? 'Placement Started' : 'Appointment Successful';
-        if (['Completed', 'Placement Completed'].includes(status)) return 'Placement Completed';
-        if (['Placement Started', 'Active', 'Joined'].includes(status)) return 'Placement Started';
-        if (['Waiting to Join'].includes(status)) return 'Waiting to Join';
-        if (['Withdrawn', 'Student Withdraw'].includes(status)) return 'Student Withdraw';
-        if (['Industry Rejected', 'Declined'].includes(status)) return 'Industry Rejected';
-        if (['Student Missed Appointment', 'No Show'].includes(status)) return 'Student Missed Appointment';
-        if (['Not Suitable Site'].includes(status)) return 'Not Suitable Site';
-        if (['Appointment Successful', 'Confirmed'].includes(status)) {
-            return hasCommencement ? 'Placement Started' : 'Appointment Successful';
-        }
-        return status;
+    // A date edit is never a manual completion. Only the embedded workflow is
+    // authoritative, so a stale standalone mirror cannot reverse an extension.
+    const saveDates = async current => {
+        const commitDates = updatePlacementDates(workflow, current, internshipData);
+        if (commitDates) await commitDates();
+        return current.internship || current.appt;
     };
-
-    // Helper to find and update student by id, studentId, or full name
-    const syncStudentPlacementStatus = async (studentId, studentName, newPlacementStatus) => {
-        try {
-            const stuQuery = [];
-            const cleanId = String(studentId || '').trim();
-            if (cleanId) {
-                stuQuery.push({ studentId: cleanId });
-                stuQuery.push({ studentId: new RegExp(`^${cleanId}$`, 'i') });
-                if (mongoose.Types.ObjectId.isValid(cleanId)) stuQuery.push({ _id: cleanId });
-            }
-            const cleanName = String(studentName || '').trim();
-            if (cleanName) {
-                stuQuery.push({ name: cleanName });
-                stuQuery.push({ name: new RegExp(`^${cleanName}$`, 'i') });
-                const parts = cleanName.split(/\s+/);
-                if (parts.length >= 2) {
-                    stuQuery.push({
-                        firstName: new RegExp(`^${parts[0]}$`, 'i'),
-                        lastName: new RegExp(`^${parts[parts.length - 1]}$`, 'i'),
-                    });
-                }
-            }
-            if (stuQuery.length > 0) {
-                await StudentModel.updateMany(
-                    { $or: stuQuery },
-                    { placementStatus: newPlacementStatus },
-                    { runValidators: false }
-                );
-            }
-        } catch (err) {
-            console.warn('[Workflow] syncStudentPlacementStatus skipped:', err.message);
-        }
-    };
+    const datesOnly = Object.keys(internshipData).every(k =>
+        ['start', 'end', 'commencementDate', 'expectedCompletionDate'].includes(k));
 
     // 1. Check if found in workflow.internships
     const internshipIndex = workflow.internships.findIndex(
@@ -1382,6 +1317,8 @@ export const updateInternship = async (workflowId, internshipId, internshipData)
 
     if (internshipIndex !== -1) {
         const existingInt = workflow.internships[internshipIndex];
+        if (datesOnly) return saveDates({ internship: existingInt });
+        updatePlacementDates(workflow, { internship: existingInt }, internshipData);
         Object.assign(existingInt, internshipData);
 
         // Normalize status
@@ -1391,15 +1328,9 @@ export const updateInternship = async (workflowId, internshipId, internshipData)
         }
 
         const isCompleted = ['Completed', 'Placement Completed'].includes(internshipData.status);
-        const hasCommencement = Boolean(existingInt.start || existingInt.commencementDate);
-        const newPs = mapToStudentPlacementStatus(internshipData.status, hasCommencement);
-
-        // Sync corresponding appointments in workflow & AppointmentModel
+        const newPs = placementLabel(internshipData.status);
         for (const appt of workflow.appointments) {
-            const matches =
-                (existingInt.studentId && appt.studentId === existingInt.studentId) ||
-                (existingInt.student && String(appt.student || '').trim().toLowerCase() === String(existingInt.student || '').trim().toLowerCase());
-            if (matches) {
+            if (internshipData.status && linkedInternship(appt, workflow.internships, workflow.appointments) === existingInt) {
                 if (isCompleted) {
                     appt.status = 'Completed';
                     appt.appointmentOutcome = 'successful';
@@ -1433,9 +1364,8 @@ export const updateInternship = async (workflowId, internshipId, internshipData)
         if (workflow.requests && workflow.requests.length > 0) {
             const isTerminalOutcome = ['Withdrawn', 'Student Withdraw', 'Student Withdrawn', 'Industry Rejected', 'Declined', 'Not Suitable Site', 'Student Missed Appointment', 'No Show'].includes(internshipData.status);
             workflow.requests.forEach((req) => {
-                const matches =
-                    (existingInt.studentId && (req.studentId === existingInt.studentId || req.id === existingInt.studentId)) ||
-                    (existingInt.student && req.student && req.student.trim().toLowerCase() === String(existingInt.student).trim().toLowerCase());
+                const matches = existingInt.studentId && req.studentId === existingInt.studentId &&
+                    !['Closed', 'Cancelled', 'Rejected', 'Completed'].includes(req.status);
                 if (matches && isTerminalOutcome) {
                     req.status = newPs;
                     req.returnedToStep1 = true;
@@ -1444,9 +1374,6 @@ export const updateInternship = async (workflowId, internshipId, internshipData)
         }
 
         await workflow.save({ validateBeforeSave: false });
-
-        // Update StudentModel
-        await syncStudentPlacementStatus(existingInt.studentId, existingInt.student, newPs);
 
         try {
             const dbId = existingInt._id;
@@ -1473,6 +1400,8 @@ export const updateInternship = async (workflowId, internshipId, internshipData)
 
     if (appointmentIndex !== -1) {
         const appt = workflow.appointments[appointmentIndex];
+        if (datesOnly) return saveDates({ appt });
+        updatePlacementDates(workflow, { appt }, internshipData);
         const isCompleted = ['Completed', 'Placement Completed'].includes(internshipData.status);
 
         if (internshipData.status) {
@@ -1526,23 +1455,18 @@ export const updateInternship = async (workflowId, internshipId, internshipData)
 
         // Upsert into workflow.internships
         const derivedIntId = appt.apptId ? `PL-${appt.apptId.substring(4)}` : null;
-        const targetCompany = internshipData.company || appt.company;
-        const existingIntIndex = workflow.internships.findIndex(
-            (i) =>
-                (derivedIntId && i.intId === derivedIntId) ||
-                (appt.studentId && i.studentId === appt.studentId && targetCompany && i.company === targetCompany) ||
-                (appt.student && i.student === appt.student && targetCompany && i.company === targetCompany)
-        );
+        const linked = linkedInternship(appt, workflow.internships, workflow.appointments);
+        const existingIntIndex = linked ? workflow.internships.indexOf(linked) : -1;
 
         const intRecord = {
-            intId: derivedIntId || (await generateIntId()),
+            intId: linked?.intId || derivedIntId || (await generateIntId()),
             student: appt.student,
             studentId: appt.studentId,
             company: internshipData.company || appt.company,
             title: internshipData.title || appt.position || 'Internship Placement',
             rto: appt.rto || 'TBD',
-            status: isCompleted ? 'Completed' : (internshipData.status || 'Waiting to Join'),
-            progress: isCompleted ? 100 : (internshipData.progress || 0),
+            status: isCompleted ? 'Completed' : (internshipData.status || linked?.status || 'Waiting to Join'),
+            progress: isCompleted ? 100 : (internshipData.progress ?? linked?.progress ?? 0),
             start: internshipData.start || internshipData.commencementDate || appt.commencementDate || '',
             end: internshipData.end || internshipData.expectedCompletionDate || appt.expectedCompletionDate || '',
             duration: '12 weeks',
@@ -1556,11 +1480,6 @@ export const updateInternship = async (workflowId, internshipId, internshipData)
         }
 
         await workflow.save({ validateBeforeSave: false });
-
-        // Update StudentModel
-        const hasCommencement = Boolean(appt.commencementDate);
-        const newPs = mapToStudentPlacementStatus(internshipData.status, hasCommencement);
-        await syncStudentPlacementStatus(appt.studentId, appt.student, newPs);
 
         try {
             const { syncChargeableStudents } = await import('../payment/payment.service.js');
@@ -1797,7 +1716,6 @@ export const getWorkflowDashboardData = async (user) => {
         requests,
         appointments,
         internships,
-        latestWorkflows,
         workflowRecords,
         students
     ] = await Promise.all([
@@ -1812,9 +1730,8 @@ export const getWorkflowDashboardData = async (user) => {
         InternshipRequestModel.find().sort({ createdAt: -1 }),
         AppointmentModel.find().sort({ createdAt: -1 }),
         InternshipModel.find().sort({ createdAt: -1 }),
-        WorkflowModel.find().sort({ updatedAt: -1 }).limit(5),
         WorkflowModel.find({}, { requests: 1, appointments: 1, internships: 1 }).lean(),
-        StudentModel.find(studentScope, { _id: 1, studentId: 1, firstName: 1, lastName: 1, name: 1, placementStatus: 1, status: 1, snoozed: 1, internshipPriority: 1 }).lean(),
+        StudentModel.find(studentScope, statusFields).lean(),
     ]);
 
     // Embedded workflow records are authoritative.
@@ -1836,149 +1753,8 @@ export const getWorkflowDashboardData = async (user) => {
         validStudentKeys.has(String(r.studentId || ''))
     );
 
-    // Build lookup maps keyed by studentId (business ID), _id string, and normalized student name
-    const apptsByStudent = {};
-    for (const a of allAppointments) {
-        const keys = [
-            a.studentId,
-            String(a._id || ''),
-            a.student ? a.student.trim().toLowerCase() : ''
-        ].filter(Boolean);
-        for (const k of keys) {
-            if (!apptsByStudent[k]) apptsByStudent[k] = [];
-            apptsByStudent[k].push(a);
-        }
-    }
-    const internshipsByStudent = {};
-    for (const i of allInternships) {
-        const keys = [
-            i.studentId,
-            String(i._id || ''),
-            i.student ? i.student.trim().toLowerCase() : ''
-        ].filter(Boolean);
-        for (const k of keys) {
-            if (!internshipsByStudent[k]) internshipsByStudent[k] = [];
-            internshipsByStudent[k].push(i);
-        }
-    }
-    const requestsByStudent = {};
-    for (const r of allRequests) {
-        const keys = [
-            r.studentId,
-            r.student ? r.student.trim().toLowerCase() : ''
-        ].filter(Boolean);
-        for (const k of keys) {
-            if (!requestsByStudent[k]) requestsByStudent[k] = [];
-            requestsByStudent[k].push(r);
-        }
-    }
-
-    // Derive the correct placementStatus for a student from live appointment/internship data
-    const deriveStatus = (stu) => {
-        const stuFullName = `${stu.firstName || ''} ${stu.lastName || ''}`.trim().toLowerCase();
-        const stuName = (stu.name || stuFullName).trim().toLowerCase();
-        const keys = [
-            stu.studentId,
-            String(stu._id || ''),
-            stuName,
-            stuFullName
-        ].filter(Boolean);
-        const appts = keys.flatMap(k => apptsByStudent[k] || []);
-        const ints = keys.flatMap(k => internshipsByStudent[k] || []);
-        const reqs = keys.flatMap(k => requestsByStudent[k] || []);
-
-        const latestReq = reqs[0];
-        const isSnoozedOrInactive =
-            stu.snoozed === true ||
-            stu.internshipPriority === 'Snooze' ||
-            stu.internshipPriority === 'Inactive' ||
-            stu.status === 'Inactive' ||
-            (latestReq && (latestReq.priority === 'Snooze' || latestReq.priority === 'Inactive'));
-
-        if (isSnoozedOrInactive) return 'N/A';
-
-        const uniqueAppts = [...new Map(appts.map(a => [String(a._id || a.apptId || a.id), a])).values()];
-        const uniqueInts = [...new Map(ints.map(i => [String(i._id || i.intId || i.id), i])).values()];
-
-        const now = new Date();
-
-        // 1. Placement Completed — when student, internship OR appointment record is explicitly Completed / Placement Completed
-        if (
-            ['Completed', 'Placement Completed'].includes(stu.placementStatus) ||
-            uniqueInts.some(i => ['Completed', 'Placement Completed'].includes(i.status)) ||
-            uniqueAppts.some(a => ['Completed', 'Placement Completed'].includes(a.status))
-        ) return 'Placement Completed';
-
-        // 2. Placement Started — confirmed with commencement date ≤ now, or active internship (excluding completed)
-        if (
-            uniqueInts.some(i => ['Active', 'Placement Started', 'Joined', 'Waiting to Join'].includes(i.status)) ||
-            uniqueAppts.some(a =>
-                !['Completed', 'Placement Completed', 'Cancelled', 'Withdrawn', 'Declined', 'Industry Rejected'].includes(a.status) &&
-                (a.status === 'Confirmed' || a.appointmentOutcome === 'successful') &&
-                a.commencementDate && new Date(a.commencementDate) <= now
-            )
-        ) return 'Placement Started';
-
-        // 3. Appointment Successful — confirmed outcome but no commencement date yet set
-        if (
-            uniqueAppts.some(a =>
-                !['Completed', 'Placement Completed', 'Cancelled', 'Withdrawn', 'Declined', 'Industry Rejected'].includes(a.status) &&
-                a.appointmentOutcome === 'successful' &&
-                !a.commencementDate
-            )
-        ) return 'Appointment Successful';
-
-        // 4. Terminal outcomes
-        const terminalAppt = uniqueAppts.find(a =>
-            ['Industry Rejected', 'Declined', 'No Show', 'Student Missed Appointment', 'Not Suitable Site', 'Withdrawn'].includes(a.status) ||
-            ['industry_rejected', 'student_withdrawal', 'not_suitable_site'].includes(a.appointmentOutcome)
-        );
-        if (terminalAppt) {
-            const s = terminalAppt.status;
-            const o = terminalAppt.appointmentOutcome;
-            if (s === 'Industry Rejected' || s === 'Declined' || o === 'industry_rejected') return 'Industry Rejected';
-            if (s === 'Not Suitable Site' || o === 'not_suitable_site') return 'Not Suitable Site';
-            if (s === 'Withdrawn' || o === 'student_withdrawal') return 'Student Withdraw';
-            if (s === 'No Show' || s === 'Student Missed Appointment') return 'Student Missed Appointment';
-        }
-
-        // 5. Appointment Scheduled — has a scheduled appointment
-        if (uniqueAppts.some(a => ['Scheduled', 'Rescheduled'].includes(a.status))) return 'Appointment Scheduled';
-
-        // 6. Industry Contacted — at least one industry contact exists on a request.
-        if (reqs.some(r => (r.contactedIndustries || []).length > 0)) return 'Industry Contacted';
-
-        // 7. In Progress — has any appointment record at all
-        if (uniqueAppts.length > 0) return 'In Progress';
-
-        // 8. A generated placement request without an appointment is in progress.
-        if (reqs.length > 0) return 'In Progress';
-
-        // 9. No request, appointment, or internship — always Awaiting
-        return 'Awaiting';
-    };
-
-    // Correct stale values in DB asynchronously (fire-and-forget, never blocks response)
-    const bulkOps = [];
-    for (const stu of students) {
-        const correct = deriveStatus(stu);
-        if (stu.placementStatus !== correct) {
-            bulkOps.push({
-                updateOne: {
-                    filter: { _id: stu._id },
-                    update: { $set: { placementStatus: correct } },
-                },
-            });
-        }
-    }
-    if (bulkOps.length > 0) {
-        StudentModel.bulkWrite(bulkOps, { ordered: false }).catch(e =>
-            console.warn('[Dashboard] placementStatus auto-correct bulkWrite failed:', e.message)
-        );
-    }
-
-    // Use the derived (corrected) values for the counts
-    const correctedStatuses = students.map(s => deriveStatus(s));
+    const statuses = buildCanonicalStatusMap(students, workflowRecords);
+    const correctedStatuses = students.map(s => statuses.get(String(s._id)));
 
     const countByPlacementStatus = (val) => correctedStatuses.filter(s => s === val).length;
 
@@ -2003,10 +1779,10 @@ export const getWorkflowDashboardData = async (user) => {
     };
 
     const internshipsStats = {
-        active: validInternships.filter((i) => i.status === "Active" || i.status === "Joined" || i.status === "Placement Started").length,
+        active: countByPlacementStatus("Placement Started"),
         joined: validInternships.filter((i) => i.status === "Joined").length,
         waitingToJoin: validInternships.filter((i) => i.status === "Waiting to Join").length,
-        completed: validInternships.filter((i) => i.status === "Completed" || i.status === "Placement Completed").length,
+        completed: countByPlacementStatus("Placement Completed"),
         onHold: validInternships.filter((i) => i.status === "On Hold").length,
         cancelled: validInternships.filter((i) => ["Cancelled", "Withdrawn"].includes(i.status)).length,
     };
@@ -2120,29 +1896,13 @@ export const getWorkflowDashboardData = async (user) => {
 // ===== Get all students for workflow step 1 =====
 export const getWorkflowStudents = async (filter = {}) => {
     const rawStudents = await StudentModel.find(filter).sort({ createdAt: -1 });
-    try {
-        const workflows = await WorkflowModel.find({}, { requests: 1, appointments: 1, internships: 1 }).lean();
-        const statusMap = buildCanonicalStatusMap(rawStudents, workflows);
-        return rawStudents.map((s) => {
-            const sObj = s.toObject ? s.toObject() : { ...s };
-            const canon =
-                statusMap.get(s.studentId) ||
-                statusMap.get(s.studentId?.toLowerCase()) ||
-                statusMap.get(s.enrollmentId) ||
-                statusMap.get(s.enrollmentId?.toLowerCase()) ||
-                statusMap.get(String(s._id || '')) ||
-                statusMap.get(s.name) ||
-                statusMap.get(s.name?.toLowerCase()) ||
-                s.placementStatus ||
-                CANONICAL_STATUSES.AWAITING;
-            sObj.canonicalStatus = canon;
-            sObj.canonicalPlacementStatus = canon;
-            sObj.placementStatus = canon;
-            return sObj;
-        });
-    } catch (_) {
-        return rawStudents;
-    }
+    const workflows = await WorkflowModel.find({}, workflowFields).lean();
+    const statuses = buildCanonicalStatusMap(rawStudents, workflows);
+    return rawStudents.map(student => {
+        const data = student.toObject();
+        applyStatus(data, statuses.get(String(student._id)));
+        return data;
+    });
 };
 
 // ===== Cascade delete — purge a student from ALL workflow data =====

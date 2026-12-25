@@ -1,3 +1,4 @@
+import { resolveCanonicalStudentStatus } from './canonicalStatus.service.js';
 import mongoose from 'mongoose';
 import StudentModel from './student.model.js';
 import NotificationModel from '../notification/notification.model.js';
@@ -229,136 +230,24 @@ export const isValidTransition = (fromStatus, toStatus) => {
  * @param {Object} workflowData - Optional workflow data (requests, appointments, internships)
  * @returns {string} - The correct lifecycle status
  */
-export const calculateLifecycleStatus = (student, workflowData = null) => {
-  // If workflow data is provided, use it; otherwise fetch from student
-  const requests = workflowData?.requests || [];
-  const appointments = workflowData?.appointments || [];
-  const internships = workflowData?.internships || [];
-  
-  // Helper to find workflow items for this student
-  const findStudentWorkflowItems = (items) => {
-    const studentId = student.studentId || String(student._id || '');
-    const studentName = student.name || `${student.firstName || ''} ${student.lastName || ''}`.trim();
-    
-    return items.filter(item => {
-      const itemStudentId = String(item.studentId || '').trim();
-      const itemStudentName = String(item.student || '').trim().toLowerCase();
-      const studentNameLower = studentName.toLowerCase();
-      
-      return (
-        itemStudentId === studentId ||
-        itemStudentName === studentNameLower ||
-        itemStudentName === studentNameLower.split(' ').join('')
-      );
-    });
+export const calculateLifecycleStatus = (student, workflowData = null, currentStatus) => {
+  const canonicalStatus = currentStatus || resolveCanonicalStudentStatus(student, workflowData || {}).canonicalStatus;
+  const lifecycle = {
+    'Placement Completed': STUDENT_LIFECYCLE_STATUSES.PLACEMENT_COMPLETED,
+    'Placement Started': STUDENT_LIFECYCLE_STATUSES.PLACEMENT_IN_PROGRESS,
+    'Appointment Successful': STUDENT_LIFECYCLE_STATUSES.APPOINTMENT_SUCCESSFUL,
+    'Appointment Scheduled': STUDENT_LIFECYCLE_STATUSES.APPOINTMENT_SCHEDULED,
+    'Student Withdraw': STUDENT_LIFECYCLE_STATUSES.STUDENT_WITHDRAWN,
+    'Industry Rejected': STUDENT_LIFECYCLE_STATUSES.STUDENT_REJECTED,
+    'Student Missed Appointment': STUDENT_LIFECYCLE_STATUSES.APPOINTMENT_MISSED,
+    'Not Suitable Site': STUDENT_LIFECYCLE_STATUSES.PLACEMENT_UNSUCCESSFUL,
+    'In Progress': STUDENT_LIFECYCLE_STATUSES.REQUEST_PENDING,
+    'Industry Contacted': STUDENT_LIFECYCLE_STATUSES.REQUEST_PENDING,
+    Snoozed: STUDENT_LIFECYCLE_STATUSES.STUDENT_ON_HOLD,
+    Inactive: STUDENT_LIFECYCLE_STATUSES.STUDENT_INACTIVE,
   };
-  
-  const studentRequests = findStudentWorkflowItems(requests);
-  const studentAppointments = findStudentWorkflowItems(appointments);
-  const studentInternships = findStudentWorkflowItems(internships);
-  
-  // Sort appointments by date (newest first) for outcome determination
-  const sortedAppointments = [...studentAppointments].sort((a, b) => {
-    const dateA = new Date(a.updatedAt || a.createdAt || a.date || 0);
-    const dateB = new Date(b.updatedAt || b.createdAt || b.date || 0);
-    return dateB - dateA;
-  });
-  
-  // 1. Check for Placement Completed (highest priority)
-  if (
-    student.placementStatus === 'Placement Completed' ||
-    studentInternships.some(i => ['Completed', 'Placement Completed'].includes(i.status)) ||
-    sortedAppointments.some(a => ['Completed', 'Placement Completed'].includes(a.status))
-  ) {
-    return STUDENT_LIFECYCLE_STATUSES.PLACEMENT_COMPLETED;
-  }
+  if (lifecycle[canonicalStatus]) return lifecycle[canonicalStatus];
 
-  // 2. Check for Active Placement / Appointment first — forward progress takes precedence over past terminal events
-  const now = new Date();
-  const hasActivePlacement =
-    studentInternships.some(i => ['Active', 'Placement Started', 'Joined', 'Waiting to Join'].includes(i.status)) ||
-    sortedAppointments.some(a => {
-      if (['Completed', 'Placement Completed', 'Cancelled', 'Withdrawn', 'Student Withdraw', 'Student Withdrawn', 'Declined', 'Industry Rejected', 'No Show', 'Not Suitable Site'].includes(a.status)) return false;
-      if (a.status === 'Confirmed' || a.appointmentOutcome === 'successful') {
-        return a.commencementDate && new Date(a.commencementDate) <= now;
-      }
-      return false;
-    });
-
-  if (hasActivePlacement) {
-    return STUDENT_LIFECYCLE_STATUSES.PLACEMENT_IN_PROGRESS;
-  }
-  
-  // 3. Check for Appointment Successful
-  const hasApptSuccessful =
-    sortedAppointments.some(a => {
-      if (['Completed', 'Placement Completed', 'Cancelled', 'Withdrawn', 'Student Withdraw', 'Student Withdrawn', 'Declined', 'Industry Rejected'].includes(a.status)) return false;
-      return a.appointmentOutcome === 'successful' || a.status === 'Confirmed';
-    });
-
-  if (hasApptSuccessful) {
-    return STUDENT_LIFECYCLE_STATUSES.APPOINTMENT_SUCCESSFUL;
-  }
-  
-  // 4. Check for Appointment Scheduled
-  const hasApptScheduled =
-    sortedAppointments.some(a =>
-      ['Scheduled', 'Rescheduled'].includes(a.status) &&
-      !['Cancelled', 'Withdrawn', 'Student Withdraw', 'Student Withdrawn', 'Declined', 'Industry Rejected', 'No Show', 'Not Suitable Site'].includes(a.status) &&
-      a.appointmentOutcome !== 'student_withdrawal'
-    );
-
-  if (hasApptScheduled) {
-    return STUDENT_LIFECYCLE_STATUSES.APPOINTMENT_SCHEDULED;
-  }
-
-  // 5. Check for Placement Unsuccessful / Withdrawn / Rejected (terminal outcomes only apply when no active appointment/placement)
-  const isWithdrawn =
-    ['Withdrawn', 'Student Withdraw', 'Student Withdrawn'].includes(student.placementStatus) ||
-    studentInternships.some(i => ['Withdrawn', 'Student Withdraw', 'Student Withdrawn'].includes(i.status)) ||
-    sortedAppointments.some(a => ['Withdrawn', 'Student Withdraw', 'Student Withdrawn'].includes(a.status) || a.appointmentOutcome === 'student_withdrawal');
-
-  if (isWithdrawn) {
-    return STUDENT_LIFECYCLE_STATUSES.STUDENT_WITHDRAWN;
-  }
-
-  const isNotSuitable =
-    student.placementStatus === 'Not Suitable Site' ||
-    studentInternships.some(i => i.status === 'Not Suitable Site') ||
-    sortedAppointments.some(a => a.status === 'Not Suitable Site' || a.appointmentOutcome === 'not_suitable_site');
-
-  if (isNotSuitable) {
-    return STUDENT_LIFECYCLE_STATUSES.PLACEMENT_UNSUCCESSFUL;
-  }
-
-  const isRejected =
-    ['Industry Rejected', 'Declined'].includes(student.placementStatus) ||
-    studentInternships.some(i => ['Industry Rejected', 'Declined'].includes(i.status)) ||
-    sortedAppointments.some(a => ['Industry Rejected', 'Declined'].includes(a.status) || a.appointmentOutcome === 'industry_rejected');
-
-  if (isRejected) {
-    return STUDENT_LIFECYCLE_STATUSES.STUDENT_REJECTED;
-  }
-
-  const isMissed =
-    ['Student Missed Appointment', 'No Show'].includes(student.placementStatus) ||
-    studentInternships.some(i => ['Student Missed Appointment', 'No Show'].includes(i.status)) ||
-    sortedAppointments.some(a => ['Student Missed Appointment', 'No Show'].includes(a.status) || a.appointmentOutcome === 'student_missed');
-
-  if (isMissed) {
-    return STUDENT_LIFECYCLE_STATUSES.APPOINTMENT_MISSED;
-  }
-  
-  // 6. Check for Request Approved/Active
-  if (studentInternships.length > 0 || studentAppointments.length > 0) {
-    return STUDENT_LIFECYCLE_STATUSES.PLACEMENT_IN_PROGRESS;
-  }
-  
-  // 7. Check for Request Pending
-  if (studentRequests.length > 0) {
-    return STUDENT_LIFECYCLE_STATUSES.REQUEST_PENDING;
-  }
-  
   // 8. Check for Under Review (student has complete profile)
   if (student.emailAddress && student.courseQualification) {
     return STUDENT_LIFECYCLE_STATUSES.UNDER_REVIEW;

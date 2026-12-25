@@ -342,6 +342,8 @@ export const appointmentSchema = z.object({
 
 // ===== Internship Schema (Step 4) =====
 export const internshipSchema = z.object({
+  commencementDate: z.string().trim().optional(),
+  expectedCompletionDate: z.string().trim().optional(),
   intId: z
     .string()
     .trim()

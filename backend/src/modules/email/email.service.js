@@ -10,7 +10,8 @@ import NotificationModel from '../notification/notification.model.js';
 import WorkflowModel, { AppointmentModel } from '../workflow/workflow.model.js';
 import StudentModel from '../student/student.model.js';
 import RtoModel from '../rto/rto.model.js';
-import { calculatePlacementEndDate } from '../../core/utils/dateCalculation.js';
+import { currentPlacement, indexStudentWorkflows, placementDates, placementDay, resolveCanonicalStudentStatus } from '../student/canonicalStatus.service.js';
+import { statusFields, workflowFields } from '../student/currentPlacement.service.js';
 import { generateInvoicePDFBuffer } from '../invoice/invoicePdf.service.js';
 
 // ─── SMTP & Auto-Email Config ──────────────────────────────────────────────────
@@ -409,61 +410,31 @@ export const checkAndSendPlacementAlerts = async () => {
   console.log('[PlacementAlerts] Running placement ending-soon check...');
 
   try {
-    // Load all workflows with their appointments and students populated
-    const workflows = await WorkflowModel.find().populate('students').lean();
-
+    const [workflows, students] = await Promise.all([
+      WorkflowModel.find({}, workflowFields).lean(),
+      StudentModel.find({}, { ...statusFields, emailAddress: 1, email: 1 }).lean(),
+    ]);
+    const groups = indexStudentWorkflows(students, workflows);
     const now = new Date();
-
+    const today = placementDay(now);
     let alertsSent = 0;
     let alertsSkipped = 0;
-
+    const active = new Map();
+    for (const student of students) {
+      const group = groups.get(student);
+      if (resolveCanonicalStudentStatus(student, group, now).canonicalStatus !== 'Placement Started') continue;
+      const current = currentPlacement(group);
+      if (current.appt) active.set(current.appt, { student, ...placementDates(student, current) });
+    }
     for (const workflow of workflows) {
-      const appointments = workflow.appointments || [];
-
-      for (const appt of appointments) {
-        // Only active / placed appointments
-        if (
-          !appt.commencementDate ||
-          ['Cancelled', 'Withdrawn', 'Declined', 'No Show', 'Not Suitable Site'].includes(appt.status)
-        ) {
-          continue;
-        }
-
+      for (const appt of workflow.appointments || []) {
+        const entry = active.get(appt);
+        if (!entry?.end || !entry.start) continue;
+        const { student: cachedStudentDoc, end: resolvedEndDate } = entry;
         const studentId = appt.studentId;
         const studentName = appt.student || 'Student';
-
-        // Single student lookup — used for both end-date calculation and email address
-        let cachedStudentDoc = null;
-        if (studentId) {
-          try {
-            const stuQuery = [{ studentId }];
-            if (mongoose.Types.ObjectId.isValid(studentId)) stuQuery.push({ _id: studentId });
-            cachedStudentDoc = await StudentModel.findOne({ $or: stuQuery }).lean();
-          } catch (_) {}
-        }
-
-        // Resolve end date — use stored value, or calculate from student hours + availability
-        let resolvedEndDate = appt.expectedCompletionDate || '';
-        if (!resolvedEndDate && cachedStudentDoc) {
-          resolvedEndDate = calculatePlacementEndDate(
-            appt.commencementDate,
-            cachedStudentDoc.placementHours,
-            cachedStudentDoc.availabilityDays,
-            cachedStudentDoc.availabilityFrom,
-            cachedStudentDoc.availabilityTo
-          );
-        }
-
-        if (!resolvedEndDate) continue;
-
-        const endDate = new Date(resolvedEndDate);
-        if (isNaN(endDate.getTime())) continue;
-
-        const diffMs = endDate.getTime() - now.getTime();
-        const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-
-        // Only alert if within 7 days and end date hasn't passed
-        if (daysLeft < 0 || daysLeft > 7) continue;
+        const daysLeft = (Date.parse(resolvedEndDate) - Date.parse(today)) / 86400000;
+        if (daysLeft < 1 || daysLeft > 7) continue;
 
         // ── Persistent deduplication ────────────────────────────────────
         // Only send one alert per 23 hours (slightly under 24h to handle

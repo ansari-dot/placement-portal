@@ -42,6 +42,8 @@ export const sanitizeStudentDataForRole = (studentDoc, role) => {
     delete s.placementSite;
     delete s.preferredIndustry;
     delete s.facilityName;
+    delete s.canonicalReason;
+    delete s.statusHistory;
     delete s.industryName;
     delete s.industryEmail;
     delete s.industryPhone;
